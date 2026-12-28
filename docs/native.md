@@ -92,7 +92,11 @@ CODEX_HOME="$dir" codex login --device-auth
 
 镜像不包含 kubeconfig。若通过技能挂载测试环境，命令应引用 `/skills/<目录名>/kubeconfig.yaml`，并显式指定测试上下文和命名空间。可先执行 `kubectl --kubeconfig <文件路径> config get-contexts` 离线核对配置。此检查不验证集群连通性或实际权限。
 
-公共镜像不提供 Rust 编译工具链或 Docker 守护进程。需要这类依赖的任务应选用专门的构建环境。更新公共镜像后，重新构建执行器镜像，以新标签发布，再更新 Team 的镜像配置。
+Linux x86_64 公共镜像提供 Rust 1.95.0、rustfmt、Clippy、GCC、G++、CMake、pkg-config、OpenSSL 开发库和 protoc。镜像使用固定工具链，不会根据仓库文件自动切换 Rust 版本。默认构建使用官方 Rust 镜像，安装组件需要访问 Rust 分发服务。镜像内不运行 Docker 守护进程。
+
+直接使用 `cargo build` 或 `cargo test` 时，入口脚本默认设置 `CARGO_BUILD_JOBS=3` 和 `CARGO_TARGET_DIR=$HOME/.cache/cargo-target`。环境变量或命令行可以覆盖默认值，项目 Makefile 也可能自行指定并行度和输出路径。首次解析依赖时需要访问对应软件源。相同原生会话复用 HOME 内的缓存，新会话有独立目录。缓存占用持久化空间，不随 ADX 空闲暂停清理。
+
+更新公共镜像后，重新构建执行器镜像，以新标签发布，再更新 Team 的镜像配置。
 
 ## 构建镜像
 

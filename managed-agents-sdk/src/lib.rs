@@ -10,6 +10,36 @@ use std::{env, time::Duration};
 use uuid::Uuid;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const API: &str = "/api/environment/v1/environments";
+/// Requested ADX CPU in millicores and memory in MiB.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Capacity {
+    cpu: std::num::NonZeroU32,
+    memory: std::num::NonZeroU32,
+}
+impl Capacity {
+    pub fn new(cpu: u32, memory: u32) -> std::io::Result<Self> {
+        let positive = |value| {
+            std::num::NonZeroU32::new(value).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "CPU and memory must be positive",
+                )
+            })
+        };
+        Ok(Self {
+            cpu: positive(cpu)?,
+            memory: positive(memory)?,
+        })
+    }
+}
+impl Default for Capacity {
+    fn default() -> Self {
+        Self {
+            cpu: std::num::NonZeroU32::new(1000).unwrap(),
+            memory: std::num::NonZeroU32::new(1024).unwrap(),
+        }
+    }
+}
 /// A host directory bound into the ADX environment.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Mount {
@@ -109,6 +139,16 @@ impl Adx {
         idle: u64,
         ttl: u64,
     ) -> Result<Environment> {
+        self.create_with_capacity(image, workspace, idle, ttl, Capacity::default())
+    }
+    pub fn create_with_capacity(
+        &self,
+        image: &str,
+        workspace: &WorkspaceSpec,
+        idle: u64,
+        ttl: u64,
+        capacity: Capacity,
+    ) -> Result<Environment> {
         let mut mounts = vec![];
         for (i, m) in workspace.mounts.iter().enumerate() {
             let absolute = |s: &str| {
@@ -131,7 +171,7 @@ impl Adx {
         if workspace.cwd != "/tmp" && !workspace.mounts.iter().any(|m| m.target == workspace.cwd) {
             return Err("invalid cwd".into());
         }
-        let v=self.request(Method::POST,API,json!({"name":format!("session-{}",Uuid::new_v4()),"namespace":"default","rootfs":{"type":"image","imageurl":image},"inheritEntrypoint":false,"cpu":1000,"memory":1024,"failover":false,"processUser":{"uid":1000,"gid":1000},"mounts":mounts,"idleTimeoutSeconds":idle,"idleAction":"pause","pauseOptions":{"storage":"local","retention":{"kind":"ttl","ttlSeconds":ttl}},"createTimeoutSeconds":120,"initCallTimeoutSeconds":30}),130)?;
+        let v=self.request(Method::POST,API,json!({"name":format!("session-{}",Uuid::new_v4()),"namespace":"default","rootfs":{"type":"image","imageurl":image},"inheritEntrypoint":false,"cpu":capacity.cpu,"memory":capacity.memory,"failover":false,"processUser":{"uid":1000,"gid":1000},"mounts":mounts,"idleTimeoutSeconds":idle,"idleAction":"pause","pauseOptions":{"storage":"local","retention":{"kind":"ttl","ttlSeconds":ttl}},"createTimeoutSeconds":120,"initCallTimeoutSeconds":30}),130)?;
         if v["status"] != "running" {
             return Err("environment unavailable".into());
         }
@@ -179,10 +219,20 @@ impl Adx {
         .map_err(|err| format!("{action}: {err}").into())
     }
     pub fn exec(&self, e: &Environment, cwd: &str, cmd: &str, envs: &Value) -> Result<Value> {
+        self.exec_timeout(e, cwd, cmd, envs, 15)
+    }
+    fn exec_timeout(
+        &self,
+        e: &Environment,
+        cwd: &str,
+        cmd: &str,
+        envs: &Value,
+        seconds: u64,
+    ) -> Result<Value> {
         self.invoke(
             e,
             "process.exec",
-            json!({"cmd":cmd,"cwd":cwd,"timeout":15,"envs":envs}),
+            json!({"cmd":cmd,"cwd":cwd,"timeout":seconds,"envs":envs}),
             320,
         )
     }

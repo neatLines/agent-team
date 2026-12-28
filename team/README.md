@@ -68,6 +68,12 @@ chmod 600 "$HOME/.config/agent-team/adx.env"
 
 员工默认使用 Pi Coding Agent。Team 根据镜像显示执行器，按配置目录使用原生账号。创建或编辑员工时可以指定模型 ID，留空沿用原生默认值。默认空闲 180 秒后暂停，暂停保留 86400 秒。SDK 在状态目录下的 `.agent-env/` 保存环境绑定。员工个人目录中的原生会话文件可在环境重建后继续使用。
 
+### 开发会话资源
+
+Team 默认每个会话申请 `TEAM_CPU_MILLIS=4000` 和 `TEAM_MEMORY_MIB=6144`，即 4 核、6 GiB。可在部署配置文件中调整，重新启动并加载配置后，下一次使用旧会话时 SDK 会按新规格重建环境。Docker 需要重新创建容器才能传入新的配置，注意下方开发部署脚本的数据清理行为。
+
+按同时活跃的环境数规划容量。同一员工在不同群、执行和复核中可以占用多个环境。四个上述规格的环境共申请 16 核、24 GiB，实际能否同时启动取决于 ADX 可调度资源。日常 Rust 构建建议先运行受影响包的测试，详见[工具与缓存](../docs/native.md#公共工具镜像)。
+
 ### 用 Docker 运行 Team
 
 确认本机 ADX 允许挂载 `/srv/agent-team/resources` 下的目录。确保 Linux 上的 Tailscale 已连接。部署用户的 UID 和主 GID 均须为 1000，并有权写入 `/srv/agent-team/team` 和 `/srv/agent-team/resources`。脚本使用前面构建的 `target/debug/team` 和基础镜像 `rust:1.95-bookworm`。如需指定其他二进制，可在构建时设置 `TEAM_BIN`。

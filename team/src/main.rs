@@ -7,8 +7,16 @@ fn image(adapter: &str) -> Option<String> {
         .ok()
         .filter(|v| !v.trim().is_empty())
 }
-fn runtime(state: &std::path::Path) -> Result<RuntimeConfig, std::num::ParseIntError> {
+fn runtime(state: &std::path::Path) -> Result<RuntimeConfig, Box<dyn std::error::Error>> {
     let mut config = RuntimeConfig {
+        capacity: managed_agents_sdk::Capacity::new(
+            std::env::var("TEAM_CPU_MILLIS")
+                .unwrap_or_else(|_| "4000".into())
+                .parse()?,
+            std::env::var("TEAM_MEMORY_MIB")
+                .unwrap_or_else(|_| "6144".into())
+                .parse()?,
+        )?,
         images: ADAPTERS
             .into_iter()
             .filter_map(|a| image(a).map(|v| (a.to_owned(), v)))

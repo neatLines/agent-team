@@ -8,6 +8,9 @@ pub struct Lease {
     #[serde(flatten)]
     pub env: Environment,
     pub workspace: WorkspaceSpec,
+    #[serde(default)]
+    capacity: crate::Capacity,
+    pub home: Option<String>,
     adapter: String,
     image: String,
     proxy: Option<String>,
@@ -80,6 +83,7 @@ impl Lease {
         if p.try_exists()? {
             let old: Self = serde_json::from_slice(&fs::read(&p)?)?;
             if !old.busy
+                && old.capacity == runtime.capacity
                 && old.workspace == workspace
                 && old.adapter == adapter
                 && old.image == image
@@ -93,15 +97,18 @@ impl Lease {
             adx.release(&old.env)?;
             fs::remove_file(p)?;
         }
-        let env = adx.create(
+        let env = adx.create_with_capacity(
             &image,
             &workspace,
             runtime.idle_seconds,
             runtime.pause_ttl_seconds,
+            runtime.capacity,
         )?;
         let lease = Self {
             env,
             workspace,
+            capacity: runtime.capacity,
+            home: None,
             adapter: adapter.into(),
             image,
             proxy,
@@ -147,7 +154,11 @@ pub fn exec(root: &Path, key: &str, command: String) -> Result<CommandOutput> {
         return Err("environment unavailable".into());
     }
     let cmd = format!("{}{}", exports(&lease.keys())?, command);
-    let v = adx.exec(&lease.env, &lease.workspace.cwd, &cmd, &lease.envs())?;
+    let mut envs = lease.envs();
+    if let Some(home) = &lease.home {
+        envs["HOME"] = json!(home);
+    }
+    let v = adx.exec_timeout(&lease.env, &lease.workspace.cwd, &cmd, &envs, 300)?;
     let raw = lease.redact(format!(
         "{}{}",
         v["stdout"].as_str().unwrap_or_default(),

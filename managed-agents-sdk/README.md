@@ -97,6 +97,7 @@ async fn ask(client: &Client, config: &SessionConfig) -> managed_agents_sdk::Res
 
 | 字段 | 约定 |
 | --- | --- |
+| `capacity` | `Capacity::new(cpu_millis, memory_mib)` 指定每个环境的资源请求，两个值均须为正。SDK 默认 1000 毫核、1024 MiB，应用可覆盖。资源变化时下次执行重新申请环境 |
 | `images` | 执行器 ID 到镜像地址的映射，支持 `pi`、`codex`、`dsh`、`mcode` |
 | `bindings` | 环境绑定目录，默认 `.agent-env`。每个会话库使用专属目录，重启后沿用 |
 | `idle_seconds` / `pause_ttl_seconds` | 创建 ADX 环境时使用的空闲阈值和暂停保留时间，默认 180 秒、86400 秒 |

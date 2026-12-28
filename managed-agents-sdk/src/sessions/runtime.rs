@@ -74,7 +74,7 @@ fn invoke(profile: Profile, p: &Value, db: &Db) -> Option<Reply> {
     let run = || -> crate::Result<Reply> {
         let ctx: RunContext = serde_json::from_value(p["context"].clone())?;
         let adx = Adx::from_env()?;
-        let (lease, reused) =
+        let (mut lease, reused) =
             lease::Lease::acquire(&db.runtime, &adx, key, adapter, ctx.workspace.clone())?;
         let env = &lease.env;
         tool("environment", &env.id);
@@ -155,6 +155,7 @@ fn invoke(profile: Profile, p: &Value, db: &Db) -> Option<Reply> {
         let answer = lease.redact(reply.answer.trim().into())?;
         let commit = Uuid::new_v4();
         adx.check(env, &format!("printf %s {commit} >{home}/commit"))?;
+        lease.home = Some(home);
         lease.save(&db.runtime.bindings, key, false)?;
         tool("idle", &env.id);
         db.lock().map_err(|_| "database busy")?.execute(

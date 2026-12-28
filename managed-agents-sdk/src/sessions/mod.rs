@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 /// Use a dedicated binding directory per session database.
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
+    pub capacity: crate::Capacity,
     pub images: BTreeMap<String, String>,
     pub bindings: PathBuf,
     pub idle_seconds: u64,
@@ -15,6 +16,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            capacity: crate::Capacity::default(),
             images: BTreeMap::new(),
             bindings: ".agent-env".into(),
             idle_seconds: 180,
