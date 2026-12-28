@@ -4,6 +4,8 @@
 
 仓库根目录是 Cargo 工作区。[Team](../team/README.md) 直接依赖 [Managed Agents SDK](../managed-agents-sdk/README.md)。两个 Rust 包编译到同一个 Team 进程中。其他 Rust 应用可以单独使用 SDK 的会话接口，无需引入员工或群聊模型。
 
+关于 Session 与原生上下文的关系、输入状态机及恢复保证，见 [Managed Agents SDK 设计](../managed-agents-sdk/DESIGN.md)。
+
 SDK 通过 ADX HTTP 接口申请环境和管理挂载，通过 Execd 直接运行原生 CLI。Team 为员工指定执行器、可选的模型 ID 和原生配置目录。留空模型 ID 时沿用执行器原生选择。
 
 ACP 协议和进程控制位于 `managed-agents-sdk/src/acp.rs`。技能目录按授权动态挂载。

@@ -6,6 +6,7 @@
 | --- | --- |
 | 部署工作台、创建员工、配置资源、协作交付 | [Team 使用与部署](team/README.md) |
 | 在自己的应用里注册 Agent、管理会话和运行 CLI | [Managed Agents SDK 接入指南](managed-agents-sdk/README.md) |
+| 理解 SDK 的职责、会话状态和恢复保证 | [Managed Agents SDK 设计](managed-agents-sdk/DESIGN.md) |
 | 理解环境、原生会话、记忆和文件的生命周期 | [架构设计](docs/architecture-v0.1.md) |
 
 ## 设计思路
