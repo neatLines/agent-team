@@ -46,8 +46,7 @@ fn default_harness() -> String {
     "codex".into()
 }
 fn harnesses() -> Vec<&'static str> {
-    crate::ADAPTERS
-        .into_iter()
+    managed_agents_sdk::sessions::adapters()
         .filter(|id| crate::image(id).is_some() || cfg!(test))
         .collect()
 }
@@ -430,11 +429,14 @@ pub(super) fn snapshot(db: &Connection) -> Result<Value> {
     let adapters = harnesses();
     let mut configs = BTreeMap::new();
     let mut efforts = BTreeMap::new();
+    let mut capabilities = BTreeMap::new();
     for &h in &adapters {
         configs.insert(h, resources::default_config(db, h)?);
+        capabilities.insert(h, managed_agents_sdk::sessions::capabilities(h));
         efforts.insert(h, managed_agents_sdk::sessions::reasoning_efforts(h));
     }
     Ok(json!({
+        "capabilities":capabilities,
         "reasoning_efforts": efforts,
         "defaults": configs,
         "guides": {"employees":guides::PERSONAL,"groups":guides::GROUP},

@@ -8,6 +8,10 @@ SDK 调用 initialize 协商能力，再使用 session/new 或 session/resume。
 
 员工的模型 ID 留空时沿用原生设置。有指定值时核对会话的 model 配置，必要时通过 session/set_config_option 或 session/set_model 切换。DSH 启动时从挂载配置的 agent-default-model 派生 acp 插件设置。执行器在沙箱内按原有工具权限运行，ACP 请求单次许可时选择 allow_once，没有该选项时取消。
 
+## 适配器能力
+
+执行器由 [SDK 适配器注册表](../managed-agents-sdk/src/acp/adapters.rs) 声明，Team 从中筛选已配置镜像的执行器，并在工作台数据的 `capabilities` 中按执行器 ID 返回静态能力。具体进程的协商结果写入 SDK 的 `capabilities` 事件。应用必须依据本次轮询和回执决定追加消息是否送达。
+
 ## 配置目录
 
 每名员工选择一个已登记的目录资源。Team 传递普通 ADX 挂载，沙箱内统一路径为 `/harness-config`。SDK 在沙箱内建立文件链接或传入原生配置路径。请使用专用目录，目录权限建议 0700，含凭据的文件建议 0600。授权的 CLI 和工具都能读取其中的凭据。

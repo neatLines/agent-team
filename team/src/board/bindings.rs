@@ -174,7 +174,10 @@ pub(super) fn config(
         if dir.use_target.is_some() {
             return Err(BAD);
         }
-        mount(ctx, dir.path, "/harness-config", harness != "codex");
+        ctx.settings
+            .workspace
+            .mounts
+            .push(managed_agents_sdk::sessions::config_mount(harness, dir.path).ok_or(BAD)?);
         ctx.settings
             .workspace
             .mounts

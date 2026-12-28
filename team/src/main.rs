@@ -1,6 +1,5 @@
 mod board;
 use managed_agents_sdk::sessions::RuntimeConfig;
-const ADAPTERS: [&str; 3] = ["codex", "dsh", "mcode"];
 fn image(adapter: &str) -> Option<String> {
     std::env::var(format!("TEAM_{}_IMAGE", adapter.to_ascii_uppercase()))
         .ok()
@@ -24,8 +23,7 @@ fn runtime(state: &std::path::Path) -> Result<RuntimeConfig, Box<dyn std::error:
                 .unwrap_or_else(|_| "6144".into())
                 .parse()?,
         )?,
-        images: ADAPTERS
-            .into_iter()
+        images: managed_agents_sdk::sessions::adapters()
             .filter_map(|a| image(a).map(|v| (a.to_owned(), v)))
             .collect(),
         bindings: state.join(".agent-env"),
