@@ -39,15 +39,16 @@ Bo 在开发组补充测试结果后，Alex 下次在开发组发言时，Team �
 
 ## 单机准备
 
-在 Linux 上准备 Rust 1.95、Node 24、Git、curl 和可访问的 ADX Core。以下命令在仓库根目录执行。
+在 Linux 上准备 Rust 1.95、Node 24、Git、curl、Docker、kubectl、Helm 和可访问的 ADX Core。以下命令在仓库根目录执行。
 
 ```sh
 npm ci --prefix managed-agents-sdk/harness --ignore-scripts --no-audit
 cargo build --locked --workspace --bins --examples
+./scripts/build-common.sh
 docker build --network none -t agent-team-pi:session managed-agents-sdk/harness
 ```
 
-将镜像发布到 ADX 节点可拉取的仓库。按需构建 [Codex、DSH 和 MiniMax Code 镜像](../docs/native.md)。首次部署时复制[通用配置模板](../.env.example)，填写 ADX 连接信息、镜像地址和配置目录。脚本读取的文件使用 Bash 语法，只加载可信文件。
+公共镜像使用构建机上的 kubectl、Helm 和 Debian 软件源，详见[工具清单与离线检查](../docs/native.md#公共工具镜像)。将镜像发布到 ADX 节点可拉取的仓库。按需构建 [Codex、DSH 和 MiniMax Code 镜像](../docs/native.md)。首次部署时复制[通用配置模板](../.env.example)，填写 ADX 连接信息、镜像地址和配置目录。脚本读取的文件使用 Bash 语法，只加载可信文件。
 
 ```bash
 mkdir -p "$HOME/.config/agent-team"

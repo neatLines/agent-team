@@ -80,6 +80,20 @@ CODEX_HOME="$dir" codex login --device-auth
 
 每个原生会话在 `/personal/.agents/<执行器>/team-cli-<UUID>` 保存独立 HOME。SDK 记录原生 ID、目录名、提交标识和群消息去重信息。重建 ADX 环境后，同一执行器可从这些文件恢复已提交的会话。目录被删除、提交标识失效或切换执行器时会创建新会话。未挂载可写个人目录的独立调用使用临时 HOME。执行开发部署会清空员工个人目录。
 
+## 公共工具镜像
+
+四种执行器都从 `agent-team-common:session` 构建。先在 Linux 构建机上安装与目标架构匹配的 kubectl 和 Helm，执行 `./scripts/build-common.sh`。脚本只把这两个可执行文件和 [Dockerfile](../deploy/Common.Dockerfile) 放进临时构建目录。构建需要访问 Debian 软件源，结束后会在断网容器内运行[工具检查](../scripts/check-tools.sh)。
+
+| 任务 | 沙箱内可用的工具 |
+| --- | --- |
+| 获取代码和文件 | Git、SSH、SCP、rsync、curl、wget |
+| 排查问题和编写脚本 | jq、ripgrep、Python 3、venv、PyYAML、Node.js、npm、Make |
+| 操作已授权的测试环境 | kubectl、Helm |
+
+镜像不包含 kubeconfig。若通过技能挂载测试环境，命令应引用 `/skills/<目录名>/kubeconfig.yaml`，并显式指定测试上下文和命名空间。可先执行 `kubectl --kubeconfig <文件路径> config get-contexts` 离线核对配置。此检查不验证集群连通性或实际权限。
+
+公共镜像不提供 Rust 编译工具链或 Docker 守护进程。需要这类依赖的任务应选用专门的构建环境。更新公共镜像后，重新构建执行器镜像，以新标签发布，再更新 Team 的镜像配置。
+
 ## 构建镜像
 
 以下命令在仓库根目录执行，适用于 Linux x86_64、Node 24 和 npm 全局安装的 Codex CLI 0.180.0、@deepseek-ai/dsh 0.3.0-rc.4。两个 CLI 从同一个通用运行镜像构建，各自包含对应的 CLI。使用独立目录作为 Docker 构建上下文，只复制程序和依赖。
@@ -91,7 +105,7 @@ codex_root=$(dirname "$(dirname "$(readlink -f "$(command -v codex)")")")
 dsh_root=$(dirname "$(dirname "$(readlink -f "$(command -v dsh)")")")
 vendor="$codex_root/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl"
 cp "$vendor/bin/codex" "$vendor/bin/codex-code-mode-host" "$vendor/codex-path/rg" "$ctx/"
-docker build --network none --target common -t agent-team-common:session managed-agents-sdk/harness
+./scripts/build-common.sh
 mkdir "$ctx/dsh"
 tar -C "$dsh_root" --exclude='*.map' --exclude='*.ts' --exclude='*.tsx' \
   --exclude='*/docs' --exclude='*/@deepseek-ai/dsh-client-ui-*' \
