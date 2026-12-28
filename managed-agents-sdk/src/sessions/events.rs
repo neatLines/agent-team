@@ -12,6 +12,7 @@ pub enum EventKind {
     ContextReset,
     Message,
     EnvironmentReady,
+    Capabilities,
     ContextCreated,
     ContextResumed,
     RecoveryRequired,
@@ -120,7 +121,7 @@ impl Session {
         if old == new {
             return Ok(());
         }
-        if new.adapter.as_deref().unwrap_or("codex") != old.adapter.as_deref().unwrap_or("codex")
+        if new.adapter_id() != old.adapter_id()
             && tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM checkpoints WHERE sid=?)",

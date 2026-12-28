@@ -74,6 +74,33 @@ pub struct WorkspaceSpec {
     pub cwd: String,
     pub mounts: Vec<Mount>,
 }
+impl WorkspaceSpec {
+    fn mounts_json(&self) -> Result<Vec<Value>> {
+        let mut mounts = vec![];
+        for (i, m) in self.mounts.iter().enumerate() {
+            let absolute = |s: &str| {
+                s.starts_with('/')
+                    && !s.contains('\0')
+                    && s[1..].split('/').all(|p| !matches!(p, "" | "." | ".."))
+            };
+            if !absolute(&m.source)
+                || !absolute(&m.target)
+                || self.mounts[..i].iter().any(|a| {
+                    a.target == m.target
+                        || a.target.starts_with(&format!("{}/", m.target))
+                        || m.target.starts_with(&format!("{}/", a.target))
+                })
+            {
+                return Err("invalid mount".into());
+            }
+            mounts.push(json!({"type":"bind","host_path":m.source,"target":m.target,"options":[if m.readonly{"ro"}else{"rw"}]}));
+        }
+        if self.cwd != "/tmp" && !self.mounts.iter().any(|m| m.target == self.cwd) {
+            return Err("invalid cwd".into());
+        }
+        Ok(mounts)
+    }
+}
 impl Default for WorkspaceSpec {
     fn default() -> Self {
         Self {
@@ -119,11 +146,21 @@ impl Adx {
         })
     }
     fn request(&self, m: Method, path: &str, body: Value, seconds: u64) -> Result<Value> {
+        self.request_with_id(m, path, body, seconds, &Uuid::new_v4().to_string())
+    }
+    fn request_with_id(
+        &self,
+        m: Method,
+        path: &str,
+        body: Value,
+        seconds: u64,
+        request_id: &str,
+    ) -> Result<Value> {
         let mut r = self
             .client
             .request(m.clone(), format!("{}{path}", self.origin))
             .header("X-Auth", &self.token)
-            .header("X-Request-Id", Uuid::new_v4().to_string())
+            .header("X-Request-Id", request_id)
             .header("Accept", "application/json")
             .timeout(Duration::from_secs(seconds));
         if path.starts_with("/direct/") {
@@ -137,7 +174,19 @@ impl Adx {
             return Ok(Value::Null);
         }
         if !res.status().is_success() {
-            return Err(format!("ADX HTTP {}", res.status()).into());
+            let status = res.status();
+            if m == Method::POST && path == API {
+                let payload = res.json::<Value>().unwrap_or_default();
+                let error = &payload["error"];
+                if error["requestId"] == request_id
+                    && error["environmentId"] == environment_id(&body)?
+                    && error["outcome"] == "not_started"
+                    && error["retry"] == "never"
+                {
+                    return Err(CreateRejected.into());
+                }
+            }
+            return Err(format!("ADX HTTP {status}").into());
         }
         if m == Method::DELETE {
             return Ok(Value::Null);
@@ -170,28 +219,17 @@ impl Adx {
         ttl: u64,
         capacity: Capacity,
     ) -> Result<Environment> {
-        let mut mounts = vec![];
-        for (i, m) in workspace.mounts.iter().enumerate() {
-            let absolute = |s: &str| {
-                s.starts_with('/')
-                    && !s.contains('\0')
-                    && s[1..].split('/').all(|p| !matches!(p, "" | "." | ".."))
-            };
-            if !absolute(&m.source)
-                || !absolute(&m.target)
-                || workspace.mounts[..i].iter().any(|a| {
-                    a.target == m.target
-                        || a.target.starts_with(&format!("{}/", m.target))
-                        || m.target.starts_with(&format!("{}/", a.target))
-                })
-            {
-                return Err("invalid mount".into());
-            }
-            mounts.push(json!({"type":"bind","host_path":m.source,"target":m.target,"options":[if m.readonly{"ro"}else{"rw"}]}));
-        }
-        if workspace.cwd != "/tmp" && !workspace.mounts.iter().any(|m| m.target == workspace.cwd) {
-            return Err("invalid cwd".into());
-        }
+        let body = Self::create_spec(image, workspace, idle, ttl, capacity)?;
+        self.create_exact(&body, &Uuid::new_v4().to_string())
+    }
+    fn create_spec(
+        image: &str,
+        workspace: &WorkspaceSpec,
+        idle: u64,
+        ttl: u64,
+        capacity: Capacity,
+    ) -> Result<Value> {
+        let mounts = workspace.mounts_json()?;
         let mut body = json!({"name":format!("session-{}",Uuid::new_v4()),"namespace":"default","rootfs":{"type":"image","imageurl":image},"inheritEntrypoint":false,"failover":false,"processUser":{"uid":1000,"gid":1000},"mounts":mounts,"idleTimeoutSeconds":idle,"idleAction":"pause","pauseOptions":{"storage":"local","retention":{"kind":"ttl","ttlSeconds":ttl}},"createTimeoutSeconds":120,"initCallTimeoutSeconds":30});
         for (key, value) in serde_json::to_value(capacity)?
             .as_object()
@@ -199,16 +237,32 @@ impl Adx {
         {
             body[key] = value.clone();
         }
-        let v = self.request(Method::POST, API, body, 130)?;
-        if v["status"] != "running" {
-            return Err("environment unavailable".into());
+        Ok(body)
+    }
+    fn create_exact(&self, body: &Value, request_id: &str) -> Result<Environment> {
+        let v = self.request_with_id(Method::POST, API, body.clone(), 130, request_id)?;
+        let id = environment_id(body)?;
+        if v["environmentId"]
+            .as_str()
+            .is_some_and(|actual| actual != id)
+            || v["requestId"]
+                .as_str()
+                .is_some_and(|actual| actual != request_id)
+        {
+            return Err(CreateMismatch.into());
+        }
+        if v["environmentId"] != id || v["requestId"] != request_id || v["status"] != "running" {
+            return Err("missing ADX creation receipt".into());
         }
         Ok(Environment {
-            id: v["environmentId"].as_str().ok_or("missing id")?.into(),
+            id,
             generation: v["creationGeneration"].clone(),
         })
     }
     pub fn exists(&self, e: &Environment) -> Result<bool> {
+        Ok(self.observe(e)?.is_some())
+    }
+    fn observe(&self, e: &Environment) -> Result<Option<Value>> {
         let v = self.request(
             Method::GET,
             &format!("/api/instances?instance_id={}", e.id()?),
@@ -216,14 +270,14 @@ impl Adx {
             10,
         )?;
         if v.is_null() || v.as_array().is_some_and(Vec::is_empty) {
-            return Ok(false);
+            return Ok(None);
         }
         if v[0]["id"] != e.id
             || (!e.generation.is_null() && v[0]["creation_generation"] != e.generation)
         {
             return Err("environment mismatch".into());
         }
-        Ok(v[0]["status"] != "deleted")
+        Ok((v[0]["status"] != "deleted").then(|| v[0].clone()))
     }
     pub fn release(&self, e: &Environment) -> Result<()> {
         if self.exists(e)? {
@@ -284,3 +338,29 @@ impl Environment {
         Ok(&self.id)
     }
 }
+
+fn environment_id(body: &Value) -> Result<String> {
+    Ok(format!(
+        "{}-{}",
+        body["namespace"].as_str().ok_or("missing namespace")?,
+        body["name"].as_str().ok_or("missing name")?
+    ))
+}
+
+#[derive(Debug)]
+struct CreateRejected;
+impl std::fmt::Display for CreateRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ADX rejected create")
+    }
+}
+impl std::error::Error for CreateRejected {}
+
+#[derive(Debug)]
+struct CreateMismatch;
+impl std::fmt::Display for CreateMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ADX create identity mismatch")
+    }
+}
+impl std::error::Error for CreateMismatch {}

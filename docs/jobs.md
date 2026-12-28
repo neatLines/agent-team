@@ -2,6 +2,8 @@
 
 每个 Session 同时运行一个推理请求。应用用 `client.session` 创建或打开会话，也可以用 `client.get_session(id)` 取回会话。
 
+- `session.plan()` 读取空闲会话的有效计划。`session.doctor().await` 额外检查宿主路径和 ADX 连接。详见 [SDK 诊断](../managed-agents-sdk/README.md#在执行前检查配置)。
+- `session.result(request_id)` 读取原输入的终态结果，配置变更后仍然可查。成功结果包含可选用量和耗时。运行中返回 `Conflict`。
 - `session.configure(&config)` 持久化工作区和指令。配置变化时需要会话空闲。
 - `session.send_interactive(&message, listener)` 接收一个装箱的回调。仅在 `Interaction::Poll { can_steer: true }` 时返回待追加的文本，其他情况返回 `None`。`Accepted` 表示执行器确认接收，`Deferred` 表示应用可排队续聊。缺少回执时不可假设未送达。`Report` 携带已结束的阶段性可见文本。
 - `session.send(&message)` 等待回复。`session.send_stream(&message)` 返回 Tokio 通道，推送最新文本、工具和状态快照，终态后关闭。丢弃接收端不会停止推理。
@@ -22,4 +24,4 @@ Team 通过 POST 调用 `/api/sessions/{id}/pause`、`/resume`、`/interrupt` �
 - 停止先记录 `interrupt_requested`。已发出的 prompt 等待 ACP 的 `cancelled` 终态，轮询时检查 5 秒确认窗口。正常完成先到则保留答案。未获得终态时尝试回收进程并记录 `unknown`。输入发送前取消可以直接结束。`cancel_confirmed` 指示是否有原生取消确认。取消和超时均不会回滚外部操作。
 - 默认不限制单次推理总时长。SDK 的 `RuntimeConfig.timeout_seconds` 与 `Profile.timeout_seconds` 均默认为 `None`。只配置一个时按指定值执行，同时设置时取较小值。Team 使用 `TEAM_RUN_TIMEOUT_SECONDS` 设置应用时限，留空或未设置表示不限时。Team 和 Profile 均接受 1 至 86400 的整数秒数。
 - 显式时限从申请环境前开始计算，SDK 在控制轮询时检查，阻塞中的 ADX 请求会影响响应时间。仅显式限时时向 Execd 的 `process.start` 传递相应的进程运行秒数。单次 HTTP 请求超时、ADX 空闲暂停及执行器自身的工具时限保持独立。
-- 成功为 `done`，取消为 `cancelled`，超时为 `timed_out`，未发送就失败为 `failed`。未知结果为 `unknown`。正常完成和获得取消确认后可更新检查点。标记缺失时需核对原生历史。继续操作要求当前执行线程仍然存在，不提供跨服务重启的进程恢复。
+- 成功为 `done`，取消为 `cancelled`，超时为 `timed_out`，准备失败或执行器明确报告截断、拒绝时为 `failed`，通过 `reason` 和 `stop_reason` 区分。未知结果为 `unknown`。收到可识别的原生终态后可更新检查点。标记缺失时需核对原生历史。继续操作要求当前执行线程仍然存在，不提供跨服务重启的进程恢复。

@@ -3,6 +3,21 @@ use crate::{Adx, Environment, Result, exports};
 use serde_json::{Value, json};
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
+/// Only the creation *request* may be retried. This journal never stores a user prompt.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+enum Phase {
+    Creating {
+        request_id: String,
+        spec: Value,
+        fresh_home: Option<String>,
+    },
+    #[default]
+    Ready,
+    Releasing,
+    Mismatch,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Lease {
     #[serde(flatten)]
@@ -15,19 +30,40 @@ pub struct Lease {
     image: String,
     proxy: Option<String>,
     busy: bool,
+    #[serde(default)]
+    state: Phase,
 }
+
 fn path(root: &Path, key: &str) -> Result<PathBuf> {
     if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid binding".into());
     }
     Ok(root.join(format!("{key}.json")))
 }
+
+fn forget(root: &Path, key: &str) -> Result<()> {
+    fs::remove_file(path(root, key)?)?;
+    fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn reserved_home(root: &Path, key: &str) -> Result<Option<String>> {
+    let p = path(root, key)?;
+    if !p.try_exists()? {
+        return Ok(None);
+    }
+    let lease: Lease = serde_json::from_slice(&fs::read(p)?)?;
+    if let Phase::Creating { fresh_home, .. } = lease.state {
+        return Ok(fresh_home);
+    }
+    Ok(None)
+}
+
 pub fn release(root: &Path, key: &str) -> Result<()> {
     let p = path(root, key)?;
     if p.try_exists()? {
-        let env: Environment = serde_json::from_slice(&fs::read(&p)?)?;
-        Adx::from_env()?.release(&env)?;
-        fs::remove_file(p)?;
+        let lease: Lease = serde_json::from_slice(&fs::read(p)?)?;
+        lease.retire(root, key, &Adx::from_env()?)?;
     }
     Ok(())
 }
@@ -35,18 +71,21 @@ pub fn release_all(root: &Path) -> Result<()> {
     if !root.try_exists()? {
         return Ok(());
     }
+    let mut failure = None;
     for entry in fs::read_dir(root)? {
         let p = entry?.path();
-        if p.extension().is_some_and(|e| e == "json") {
-            release(
+        if p.extension().is_some_and(|e| e == "json")
+            && let Err(e) = release(
                 root,
                 p.file_stem()
                     .and_then(|s| s.to_str())
                     .ok_or("invalid binding")?,
-            )?
+            )
+        {
+            failure = Some(e);
         }
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 impl Lease {
     pub fn save(&self, root: &Path, key: &str, busy: bool) -> Result<()> {
@@ -61,15 +100,89 @@ impl Lease {
         let mut data = serde_json::to_value(self)?;
         data["busy"] = json!(busy);
         f.write_all(&serde_json::to_vec(&data)?)?;
+        f.sync_all()?;
         fs::rename(tmp, p)?;
+        fs::File::open(root)?.sync_all()?;
         Ok(())
     }
+
+    fn retire(mut self, root: &Path, key: &str, adx: &Adx) -> Result<()> {
+        match self.state {
+            Phase::Mismatch => return Err(crate::CreateMismatch.into()),
+            Phase::Creating { .. } => {
+                // Cleanup must never start an environment to recover its receipt.
+                let Some(row) = adx.observe(&self.env)? else {
+                    return forget(root, key);
+                };
+                self.identify(&row)?;
+            }
+            _ => (),
+        }
+        self.state = Phase::Releasing;
+        self.save(root, key, true)?;
+        adx.release(&self.env)?;
+        forget(root, key)
+    }
+
+    fn identify(&mut self, row: &Value) -> Result<()> {
+        if row["image"] != self.image || row["creation_generation"].as_u64().is_none_or(|g| g == 0)
+        {
+            return Err(crate::CreateMismatch.into());
+        }
+        self.env.generation = row["creation_generation"].clone();
+        Ok(())
+    }
+
+    fn confirm(mut self, root: &Path, key: &str) -> Result<Self> {
+        self.state = Phase::Ready;
+        self.busy = true;
+        self.save(root, key, true)?;
+        Ok(self)
+    }
+
+    // This method is entered only after the immutable create spec and ID are durable.
+    fn create(mut self, root: &Path, key: &str, adx: &Adx) -> Result<Self> {
+        let Phase::Creating {
+            request_id, spec, ..
+        } = &self.state
+        else {
+            return Err("missing create intent".into());
+        };
+        if crate::environment_id(spec)? != self.env.id {
+            return Err(crate::CreateMismatch.into());
+        }
+        match adx.create_exact(spec, request_id) {
+            Ok(env) => self.env = env,
+            Err(e) if e.is::<crate::CreateRejected>() => {
+                forget(root, key)?;
+                return Err(e);
+            }
+            Err(e) if e.is::<crate::CreateMismatch>() => {
+                self.state = Phase::Mismatch;
+                self.save(root, key, true)?;
+                return Err(e);
+            }
+            Err(e) => {
+                // A transport failure may have hidden a successful create.
+                let Some(row) = adx.observe(&self.env)? else {
+                    return Err(e);
+                };
+                if row["status"] != "running" {
+                    return Err(e);
+                }
+                self.identify(&row)?;
+            }
+        }
+        self.confirm(root, key)
+    }
+
     pub fn acquire(
         runtime: &RuntimeConfig,
         adx: &Adx,
         key: &str,
         adapter: &str,
         workspace: WorkspaceSpec,
+        fresh_home: Option<String>,
     ) -> Result<(Self, bool)> {
         let root = &runtime.bindings;
         let p = path(root, key)?;
@@ -81,29 +194,52 @@ impl Lease {
         fs::create_dir_all(root)?;
         let proxy = runtime.proxy.clone();
         if p.try_exists()? {
-            let old: Self = serde_json::from_slice(&fs::read(&p)?)?;
-            if !old.busy
-                && old.capacity == runtime.capacity
+            let mut old: Self = serde_json::from_slice(&fs::read(&p)?)?;
+            let same = old.capacity == runtime.capacity
                 && old.workspace == workspace
                 && old.adapter == adapter
                 && old.image == image
-                && old.proxy == proxy
-                && adx.exists(&old.env)?
-            {
-                adx.check(&old.env, "true")?;
-                old.save(root, key, true)?;
-                return Ok((old, true));
+                && old.proxy == proxy;
+            match &old.state {
+                Phase::Creating { spec, .. }
+                    if same
+                        && spec["idleTimeoutSeconds"] == runtime.idle_seconds
+                        && spec["pauseOptions"]["retention"]["ttlSeconds"]
+                            == runtime.pause_ttl_seconds =>
+                {
+                    match adx.observe(&old.env)? {
+                        None => return Ok((old.create(root, key, adx)?, false)),
+                        Some(row)
+                            if matches!(row["status"].as_str(), Some("running" | "paused")) =>
+                        {
+                            old.identify(&row)?;
+                            adx.check(&old.env, "true")?;
+                            return Ok((old.confirm(root, key)?, true));
+                        }
+                        Some(row) if row["status"] == "failed" => (),
+                        _ => return Err("environment creation in progress".into()),
+                    }
+                }
+                Phase::Ready if same && !old.busy && adx.exists(&old.env)? => {
+                    adx.check(&old.env, "true")?;
+                    old.save(root, key, true)?;
+                    return Ok((old, true));
+                }
+                _ => (),
             }
-            adx.release(&old.env)?;
-            fs::remove_file(p)?;
+            old.retire(root, key, adx)?;
         }
-        let env = adx.create_with_capacity(
+        let spec = Adx::create_spec(
             &image,
             &workspace,
             runtime.idle_seconds,
             runtime.pause_ttl_seconds,
             runtime.capacity,
         )?;
+        let env = Environment {
+            id: crate::environment_id(&spec)?,
+            generation: Value::Null,
+        };
         let lease = Self {
             env,
             workspace,
@@ -113,12 +249,14 @@ impl Lease {
             image,
             proxy,
             busy: true,
+            state: Phase::Creating {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                spec,
+                fresh_home,
+            },
         };
-        if let Err(err) = lease.save(root, key, true) {
-            adx.release(&lease.env)?;
-            return Err(err);
-        }
-        Ok((lease, false))
+        lease.save(root, key, true)?;
+        Ok((lease.create(root, key, adx)?, false))
     }
     pub fn envs(&self) -> Value {
         match &self.proxy {
@@ -194,3 +332,6 @@ pub fn exec(root: &Path, key: &str, command: String) -> Result<CommandOutput> {
         stdout,
     })
 }
+
+#[cfg(test)]
+mod tests;

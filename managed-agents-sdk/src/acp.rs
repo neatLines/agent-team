@@ -15,7 +15,8 @@ pub enum Interaction {
 }
 pub type Listener = Box<dyn FnMut(Interaction) -> Option<String> + Send>;
 /// Applies to ACP permission requests. Native CLI policies still apply.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PermissionPolicy {
     #[default]
     Decline,
@@ -24,27 +25,71 @@ pub enum PermissionPolicy {
     /// Also activate full-access modes for the bundled Codex and DSH binaries.
     TrustedSandbox,
 }
+/// Protocol declarations at the start of this input. No claims about future calls.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Negotiated {
+    pub resume: bool,
+    pub steering: bool,
+    pub http_mcp: Option<bool>,
+    pub reasoning_effort: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    #[default]
+    EndTurn,
+    Cancelled,
+    MaxTokens,
+    MaxTurnRequests,
+    Refusal,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolEvent {
+    pub kind: String,
+    pub call_id: Option<String>,
+    pub status: Option<ToolStatus>,
+    pub update: bool,
+}
 pub enum Progress {
+    Capabilities(Negotiated),
     Ready(String),
     Sent,
     Report(String),
     Poll(bool),
     Receipt(bool),
     Text(String),
-    Tool(String),
+    Tool(ToolEvent),
     Paused,
     Resumed,
 }
 #[derive(Default)]
 pub struct Reply {
-    pub cancelled: bool,
+    pub stop_reason: StopReason,
     pub session: String,
     pub answer: String,
     last_message: Option<String>,
     after_tool: bool,
     pub model: String,
-    pub input: u64,
-    pub output: u64,
+    pub usage: Usage,
+    adapter: Option<&'static adapters::Adapter>,
+    tools: std::collections::HashMap<String, String>,
 }
 /// Streamable HTTP server supplied by the caller for ACP setup and resume.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -109,7 +154,7 @@ impl Cli<'_> {
         args
     }
 }
-mod adapters;
+pub(crate) mod adapters;
 
 // ACP stdio is newline-delimited JSON-RPC. A server can issue its own
 // requests while a client request is outstanding, including with the same id.
@@ -173,30 +218,56 @@ impl Reply {
                     self.answer.push_str(text);
                 }
             }
-            // DSH reports uncached input separately. Its standard usage_update
-            // measures context occupancy, not the billed tokens for this step.
-            Some("_dsh/usage") => {
-                for field in ["inputTokens", "cacheReadTokens", "cacheWriteTokens"] {
-                    self.input = self
-                        .input
-                        .saturating_add(u[field].as_u64().unwrap_or_default());
+            Some("tool_call" | "tool_call_update") => {
+                let update = u["sessionUpdate"] == "tool_call_update";
+                let call_id = u["toolCallId"]
+                    .as_str()
+                    .filter(|s| s.len() <= 256)
+                    .map(str::to_owned);
+                let status = match u["status"].as_str() {
+                    Some("pending") => Some(ToolStatus::Pending),
+                    Some("in_progress") => Some(ToolStatus::InProgress),
+                    Some("completed") => Some(ToolStatus::Completed),
+                    Some("failed") => Some(ToolStatus::Failed),
+                    _ => None,
+                };
+                if update && status.is_none() {
+                    return Ok(());
                 }
-                self.output = self
-                    .output
-                    .saturating_add(u["outputTokens"].as_u64().unwrap_or_default());
+                if !update {
+                    self.after_tool = true;
+                }
+                let kind = u["kind"]
+                    .as_str()
+                    .or_else(|| {
+                        call_id
+                            .as_ref()
+                            .and_then(|id| self.tools.get(id))
+                            .map(String::as_str)
+                    })
+                    .unwrap_or("tool")
+                    .chars()
+                    .take(64)
+                    .collect::<String>();
+                if let Some(id) = &call_id {
+                    if matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed)) {
+                        self.tools.remove(id);
+                    } else if !update {
+                        self.tools.insert(id.clone(), kind.clone());
+                    }
+                }
+                emit(Progress::Tool(ToolEvent {
+                    kind,
+                    call_id,
+                    status,
+                    update,
+                }));
             }
-            Some("tool_call") => {
-                self.after_tool = true;
-                emit(Progress::Tool(
-                    u["kind"]
-                        .as_str()
-                        .unwrap_or("tool")
-                        .chars()
-                        .take(64)
-                        .collect(),
-                ));
+            _ => {
+                if let Some(adapter) = self.adapter {
+                    (adapter.update)(u, &mut self.usage)
+                }
             }
-            _ => {}
         }
         Ok(())
     }
@@ -388,16 +459,8 @@ impl Connection<'_> {
             return Err("unsupported ACP version".into());
         }
         let caps = &init["agentCapabilities"];
-        self.steering = match cli.adapter {
-            "mcode" => Some("mcode/session/steer"),
-            "codex"
-                if init["_meta"]["steering"]["supported"] == true
-                    || caps["_meta"]["steering"]["supported"] == true =>
-            {
-                Some("_session/steering")
-            }
-            _ => None,
-        };
+        let adapter = adapters::adapter(cli.adapter).ok_or("unknown adapter")?;
+        self.steering = adapter.steering_route(&init);
         let servers: Vec<_> = cli.mcp_servers.iter().map(McpServer::acp).collect();
         let mut params = json!({"cwd":cli.cwd,"mcpServers":servers});
         let method = if let Some(id) = cli.session {
@@ -440,13 +503,7 @@ impl Connection<'_> {
             .or_else(|| info["models"]["currentModelId"].as_str());
         let mut model = current.unwrap_or(cli.adapter).to_owned();
         if !cli.model.is_empty() {
-            let mut value = cli.model.to_owned();
-            if cli.adapter == "dsh"
-                && let Some(id) = current
-                && let Ok([provider, _]) = serde_json::from_str::<[String; 2]>(id)
-            {
-                value = json!([provider, cli.model]).to_string();
-            }
+            let value = (adapter.model_id)(current, cli.model);
             if current != Some(&value) {
                 if opts.iter().any(|o| o["id"] == "model") {
                     self.call(
@@ -476,10 +533,22 @@ impl Connection<'_> {
                     x["id"] == "reasoning_effort" && x["currentValue"] == cli.reasoning_effort
                 })
             }) {
-                return Err("ACP did not confirm reasoning effort".into());
+                return Err(
+                    sessions::Error::Configuration(sessions::ConfigIssue::ReasoningEffort).into(),
+                );
             }
         }
+        (self.emit)(Progress::Capabilities(Negotiated {
+            resume: caps["sessionCapabilities"]["resume"].is_object()
+                || caps["loadSession"] == true,
+            steering: self.steering.is_some(),
+            http_mcp: caps["mcpCapabilities"]["http"].as_bool(),
+            reasoning_effort: !adapter.efforts.is_empty()
+                && (!cli.reasoning_effort.is_empty()
+                    || opts.iter().any(|o| o["id"] == "reasoning_effort")),
+        }))?;
         let mut r = Reply {
+            adapter: Some(adapter),
             session: sid.into(),
             model,
             ..Default::default()
@@ -489,15 +558,17 @@ impl Connection<'_> {
             json!({"sessionId":sid,"prompt":[{"type":"text","text":prompt}]}),
             Some(&mut r),
         )?;
-        if end["stopReason"] == "cancelled" {
-            r.cancelled = true;
-            return Ok(r);
+        r.stop_reason = serde_json::from_value(end["stopReason"].clone())
+            .map_err(|_| "unconfirmed ACP stop reason")?;
+        if r.stop_reason == StopReason::EndTurn && r.answer.trim().is_empty() {
+            return Err("empty ACP reply".into());
         }
-        if end["stopReason"] != "end_turn" || r.answer.trim().is_empty() {
-            return Err(format!("incomplete ACP reply ({})", end["stopReason"]).into());
-        }
-        r.input = end["usage"]["inputTokens"].as_u64().unwrap_or(r.input);
-        r.output = end["usage"]["outputTokens"].as_u64().unwrap_or(r.output);
+        r.usage.input_tokens = end["usage"]["inputTokens"]
+            .as_u64()
+            .or(r.usage.input_tokens);
+        r.usage.output_tokens = end["usage"]["outputTokens"]
+            .as_u64()
+            .or(r.usage.output_tokens);
         Ok(r)
     }
 }
@@ -597,7 +668,7 @@ mod tests {
             let params = json!({"sessionId":sid,"update":{"sessionUpdate":kind,"kind":"execute","content":{"type":"text","text":text}}});
             r.update(&params, &mut |event| {
                 if let Progress::Tool(name) = event {
-                    tools.push(name)
+                    tools.push(name.kind)
                 }
             })
             .unwrap();
@@ -608,6 +679,7 @@ mod tests {
     #[test]
     fn dsh_counts_current_session_steps_and_ignores_context_occupancy() {
         let mut r = Reply {
+            adapter: adapters::adapter("dsh"),
             session: "s".into(),
             ..Default::default()
         };
@@ -615,7 +687,40 @@ mod tests {
             r.update(&json!({"sessionId":sid,"update":{"sessionUpdate":"_dsh/usage","inputTokens":10,"cacheReadTokens":3,"cacheWriteTokens":2,"outputTokens":7}}), &mut |_|{}).unwrap();
         }
         r.update(&json!({"sessionId":"s","update":{"sessionUpdate":"usage_update","used":9000,"size":12000}}), &mut |_|{}).unwrap();
-        assert_eq!((r.input, r.output), (30, 14));
+        assert_eq!(
+            (r.usage.input_tokens, r.usage.output_tokens),
+            (Some(30), Some(14))
+        );
+    }
+    #[test]
+    fn tool_updates_keep_correlation_without_raw_arguments() {
+        let mut reply = Reply {
+            session: "s".into(),
+            ..Default::default()
+        };
+        let mut events = vec![];
+        for update in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"a","kind":"execute","status":"pending","rawInput":"private"}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","rawOutput":"private"}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"failed","rawOutput":"private"}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"b","kind":"read","status":"completed"}),
+        ] {
+            reply
+                .update(&json!({"sessionId":"s","update":update}), &mut |event| {
+                    if let Progress::Tool(t) = event {
+                        events.push(t);
+                    }
+                })
+                .unwrap();
+        }
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1].status, Some(ToolStatus::Failed));
+        assert_eq!(events[1].kind, "execute");
+        assert_eq!(events[1].call_id.as_deref(), Some("a"));
+        assert!(events[1].update);
+        assert_eq!(events[2].status, Some(ToolStatus::Completed));
+        assert!(!serde_json::to_string(&events).unwrap().contains("private"));
+        assert!(reply.tools.is_empty());
     }
     #[test]
     fn permissions_are_single_use() {

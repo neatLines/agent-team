@@ -111,19 +111,10 @@ impl Session {
         settings(&c, self.id)
     }
     pub(super) fn input(&self, message: &Message) -> SdkResult<RunInput> {
-        let SessionConfig {
-            mcp_servers,
-            workspace,
-            instructions,
-        } = self.config()?;
         Ok(RunInput {
             request_id: message.request_id.clone(),
             message: message.text.clone(),
-            context: RunContext {
-                mcp_servers,
-                workspace,
-                instructions,
-            },
+            context: self.config()?,
         })
     }
     pub async fn submit(&self, message: &Message) -> SdkResult<Receipt> {

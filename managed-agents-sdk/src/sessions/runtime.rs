@@ -60,10 +60,7 @@ fn admit(db: &Db, sid: i64, input: &RunInput) -> SdkResult<(i64, Option<Executio
         return Err(Error::Forbidden);
     }
     let config = session::settings(&tx, sid)?;
-    if config.workspace != input.context.workspace
-        || config.instructions != input.context.instructions
-        || config.mcp_servers != input.context.mcp_servers
-    {
+    if config != input.context {
         return Err(Error::Conflict);
     }
     let prior = tx
@@ -132,25 +129,62 @@ pub(super) async fn send(
         return worker.await.map_err(|_| ERR)?;
     }
     let c = db.lock().map_err(|_| ERR)?;
-    let (state, body): (String, Option<String>) = c
+    saved_result(&c, id, sid)
+}
+
+impl Session {
+    /// Read the original terminal result by input ID, independent of subsequent configuration changes.
+    /// Pending inputs return Conflict. This read never admits work.
+    pub fn result(&self, request_id: &str) -> SdkResult<MessageResult> {
+        let c = self.client.db.lock().map_err(|_| ERR)?;
+        let id = c
+            .query_row(
+                "SELECT id FROM runs WHERE sid=? AND request=?",
+                params![self.id, request_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| ERR)?
+            .ok_or(Error::NotFound)?;
+        saved_result(&c, id, self.id)
+    }
+}
+
+fn saved_result(c: &Connection, id: i64, sid: i64) -> SdkResult<MessageResult> {
+    let (state, body, request_id, message): (String, Option<String>, String, String) = c
         .query_row(
-            "SELECT state,result FROM message_results WHERE run=?",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "SELECT state,result,request,message FROM message_results JOIN runs ON runs.id=run
+             WHERE run=? AND sid=?",
+            params![id, sid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .map_err(|_| ERR)?;
     match state.as_str() {
         "done" => Ok(MessageResult {
             session_id: sid,
-            request_id: input.request_id.clone(),
-            message: input.message.clone(),
+            request_id,
+            message,
             output: serde_json::from_str(&body.ok_or(ERR)?).map_err(|_| ERR)?,
         }),
         "pending" | "cancelling" => Err(Error::Conflict),
         "cancelled" => Err(Error::Cancelled),
         "timed_out" => Err(Error::TimedOut),
         "unknown" => Err(Error::Unknown),
-        "failed" if body.as_deref() == Some(RECOVERY) => Err(Error::RecoveryRequired),
+        "failed" => {
+            let data: Value =
+                serde_json::from_str(body.as_deref().unwrap_or("{}")).map_err(|_| ERR)?;
+            match data["reason"].as_str() {
+                Some("recovery_required") => Err(Error::RecoveryRequired),
+                Some("environment") => Err(Error::Environment),
+                Some("harness_stopped") => Err(Error::Stopped(
+                    serde_json::from_value(data["stop_reason"].clone()).map_err(|_| ERR)?,
+                )),
+                _ if data.get("issue").is_some() => Err(Error::Configuration(
+                    serde_json::from_value(data["issue"].clone()).map_err(|_| ERR)?,
+                )),
+                _ => Err(Error::Harness),
+            }
+        }
         _ => Err(Error::Harness),
     }
 }
@@ -179,13 +213,13 @@ impl Execution {
     }
 
     fn invoke(&self, db: &Db, mut listener: crate::Listener) -> Outcome {
-        let adapter = self.profile.adapter.as_deref().unwrap_or("codex");
+        let adapter = self.profile.adapter_id();
         let start = Instant::now();
-        if !db.runtime.images.contains_key(adapter) {
-            let _ = self.tool(db, "error", "missing adapter image");
-            return Outcome::Error(Error::Harness);
-        }
-        let limit = db.runtime.execution_limit(&self.profile);
+        let plan = match plan::resolve(&db.runtime, &self.profile, &self.input.context) {
+            Ok(plan) => plan,
+            Err(error) => return Outcome::Error(error),
+        };
+        let limit = plan.timeout_seconds;
         let ctx = &self.input.context;
         let mut ready = false;
         let mut acquired = false;
@@ -200,9 +234,16 @@ impl Execution {
                 ctx,
                 &self.input.message,
             )?;
-            let adx = Adx::from_env()?;
-            let (mut lease, reused) =
-                lease::Lease::acquire(&db.runtime, &adx, &self.key, adapter, workspace)?;
+            let adx = Adx::from_env().map_err(|_| Error::Configuration(ConfigIssue::Adx))?;
+            let (mut lease, reused) = lease::Lease::acquire(
+                &db.runtime,
+                &adx,
+                &self.key,
+                adapter,
+                workspace,
+                native.fresh_home.clone(),
+            )
+            .map_err(|_| Error::Environment)?;
             acquired = true;
             let env = &lease.env;
             self.tool(db, "environment", &env.id)?;
@@ -248,6 +289,9 @@ impl Execution {
                 || jobs::control(db, self.id, start.elapsed(), limit),
                 |event| {
                     match event {
+                        Progress::Capabilities(caps) => {
+                            self.record(db, EventKind::Capabilities, json!(caps))?
+                        }
                         Progress::Ready(sid) => {
                             native.ready(db, self.sid, &self.input.request_id, sid)?;
                             ready = true;
@@ -301,9 +345,13 @@ impl Execution {
                                 params![safe, self.id],
                             )?;
                         }
-                        Progress::Tool(name) => {
-                            self.tool(db, &name, adapter)?;
-                            self.record(db, EventKind::Tool, json!({"kind":name}))?;
+                        Progress::Tool(mut event) => {
+                            event.kind = lease.redact(event.kind)?;
+                            event.call_id = event.call_id.map(|id| lease.redact(id)).transpose()?;
+                            if !event.update {
+                                self.tool(db, &event.kind, adapter)?;
+                            }
+                            self.record(db, EventKind::Tool, json!(event))?;
                         }
                         Progress::Paused => jobs::acknowledge(db, self.id, true),
                         Progress::Resumed => jobs::acknowledge(db, self.id, false),
@@ -331,8 +379,11 @@ impl Execution {
                 }
                 let reason = if ready {
                     Error::Unknown
-                } else if error.downcast_ref::<Error>() == Some(&Error::RecoveryRequired) {
-                    Error::RecoveryRequired
+                } else if let Some(
+                    e @ (Error::Configuration(_) | Error::Environment | Error::RecoveryRequired),
+                ) = error.downcast_ref::<Error>()
+                {
+                    *e
                 } else {
                     Error::Harness
                 };
@@ -353,7 +404,16 @@ impl Execution {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|_| ERR)?;
-        let acknowledged = matches!(&outcome,Outcome::Confirmed(reply,_) if reply.cancelled);
+        let duration_ms:i64 = tx.query_row(
+            "SELECT max(0,cast((julianday('now')-started)*86400000 as integer)) FROM live WHERE run=?",
+            [self.id],
+            |r| r.get(0),
+        ).map_err(|_|ERR)?;
+        let confirmed = match &outcome {
+            Outcome::Confirmed(reply, _) => Some((reply.stop_reason, reply.usage)),
+            Outcome::Error(_) => None,
+        };
+        let acknowledged = matches!(confirmed, Some((StopReason::Cancelled, _)));
         let result = match outcome {
             Outcome::Confirmed(reply, checkpoint) => {
                 if let Some(next) = checkpoint {
@@ -371,20 +431,27 @@ impl Execution {
                     "UPDATE live SET model=?,input=?,output=? WHERE run=?",
                     params![
                         reply.model,
-                        i64::try_from(reply.input).map_err(|_| ERR)?,
-                        i64::try_from(reply.output).map_err(|_| ERR)?,
+                        i64::try_from(reply.usage.input_tokens.unwrap_or_default())
+                            .unwrap_or(i64::MAX),
+                        i64::try_from(reply.usage.output_tokens.unwrap_or_default())
+                            .unwrap_or(i64::MAX),
                         self.id
                     ],
                 )
                 .map_err(|_| ERR)?;
-                if reply.cancelled {
+                if reply.stop_reason == StopReason::Cancelled {
                     Err(if expired {
                         Error::TimedOut
                     } else {
                         Error::Cancelled
                     })
+                } else if reply.stop_reason != StopReason::EndTurn {
+                    Err(Error::Stopped(reply.stop_reason))
                 } else {
                     Ok(ModelOutput {
+                        duration_ms: Some(u64::try_from(duration_ms).map_err(|_| ERR)?),
+                        stop_reason: reply.stop_reason,
+                        usage: reply.usage,
                         answer: reply.answer,
                         model: reply.model,
                     })
@@ -394,7 +461,7 @@ impl Execution {
             Outcome::Error(e) if cancel && e != Error::Unknown => Err(Error::Cancelled),
             Outcome::Error(e) => Err(e),
         };
-        let (state, body) = match &result {
+        let (state, mut body) = match &result {
             Ok(output) => (
                 "done",
                 Some(serde_json::to_string(output).map_err(|_| ERR)?),
@@ -409,6 +476,17 @@ impl Execution {
                 )?;
                 ("failed", Some(RECOVERY.into()))
             }
+            Err(Error::Configuration(issue)) => (
+                "failed",
+                Some(json!({"reason":"before_prompt","issue":issue}).to_string()),
+            ),
+            Err(Error::Environment) => {
+                ("failed", Some(json!({"reason":"environment"}).to_string()))
+            }
+            Err(Error::Stopped(reason)) => (
+                "failed",
+                Some(json!({"reason":"harness_stopped","stop_reason":reason}).to_string()),
+            ),
             Err(Error::Unknown) => (
                 "unknown",
                 Some(json!({"reason":"terminal_receipt_missing"}).to_string()),
@@ -426,7 +504,28 @@ impl Execution {
                 Some(json!({"reason":"before_prompt"}).to_string()),
             ),
         };
-        tx.execute("UPDATE live SET elapsed=cast((julianday('now')-started)*86400000 as integer),text=? WHERE run=?",params![result.as_ref().map(|o|o.answer.as_str()).unwrap_or_default(),self.id]).map_err(|_|ERR)?;
+        if result.is_err()
+            && let Some((reason, usage)) = confirmed
+        {
+            let mut details: Value =
+                serde_json::from_str(body.as_deref().ok_or(ERR)?).map_err(|_| ERR)?;
+            details["stop_reason"] = json!(reason);
+            details["usage"] = json!(usage);
+            details["duration_ms"] = json!(duration_ms);
+            body = Some(details.to_string());
+        }
+        tx.execute(
+            "UPDATE live SET elapsed=?,text=? WHERE run=?",
+            params![
+                duration_ms,
+                result
+                    .as_ref()
+                    .map(|o| o.answer.as_str())
+                    .unwrap_or_default(),
+                self.id
+            ],
+        )
+        .map_err(|_| ERR)?;
         tx.execute(
             "UPDATE message_results SET state=?,result=? WHERE run=?",
             params![state, body, self.id],

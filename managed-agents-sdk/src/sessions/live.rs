@@ -142,9 +142,11 @@ impl Client {
             env_key(&c, id)?
         };
         let root = self.db.runtime.bindings.clone();
-        tokio::task::spawn_blocking(move || lease::release(&root, &key).map_err(|_| Error::Harness))
-            .await
-            .map_err(|_| ERR)?
+        tokio::task::spawn_blocking(move || {
+            lease::release(&root, &key).map_err(|_| Error::Environment)
+        })
+        .await
+        .map_err(|_| ERR)?
     }
 
     pub async fn delete_session(&self, id: i64) -> SdkResult<()> {

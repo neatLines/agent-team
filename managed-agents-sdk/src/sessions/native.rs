@@ -28,6 +28,7 @@ impl UuidString {
 }
 pub(super) struct Native {
     pub home: String,
+    pub fresh_home: Option<String>,
     pub session: Option<String>,
     dir: UuidString,
     marker: PathBuf,
@@ -47,7 +48,7 @@ impl Native {
         ctx: &RunContext,
         message: &str,
     ) -> SdkResult<Self> {
-        let adapter = profile.adapter.as_deref().unwrap_or("codex");
+        let adapter = profile.adapter_id();
         let root = runtime
             .native_root
             .clone()
@@ -56,9 +57,16 @@ impl Native {
             return Err(ERR);
         }
         let path = root.join(key);
-        let dir = prior
-            .map(|p| p.dir.clone())
-            .unwrap_or_else(|| UuidString(Uuid::new_v4().to_string()));
+        let reserved = if prior.is_none() {
+            lease::reserved_home(&runtime.bindings, key).map_err(|_| Error::Environment)?
+        } else {
+            None
+        };
+        let dir = match (prior, &reserved) {
+            (Some(cp), _) => cp.dir.clone(),
+            (_, Some(home)) => UuidString(home.clone()),
+            _ => UuidString(Uuid::new_v4().to_string()),
+        };
         let segment = dir.segment()?;
         let marker = path.join(format!("commit-{segment}"));
         // Only the current native home is visible to the guest. The receipt marker
@@ -82,7 +90,10 @@ impl Native {
         if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             return Err(Error::Unavailable);
         }
-        if prior.is_none() {
+        if reserved.is_some() && !mount.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(Error::RecoveryRequired);
+        }
+        if prior.is_none() && reserved.is_none() {
             fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&mount)
@@ -117,6 +128,7 @@ impl Native {
             message.to_owned()
         };
         Ok(Self {
+            fresh_home: prior.is_none().then_some(segment),
             home: "/agent-state/home".into(),
             cwd_mount,
             dir,

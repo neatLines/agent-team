@@ -17,7 +17,9 @@ fn input(s: &Session, id: &str) -> RunInput {
 
 fn confirmed(cancelled: bool, checkpoint: Option<Checkpoint>) -> Outcome {
     let mut reply = crate::Reply::default();
-    reply.cancelled = cancelled;
+    if cancelled {
+        reply.stop_reason = StopReason::Cancelled;
+    }
     reply.answer = "answer".into();
     reply.model = "model".into();
     Outcome::Confirmed(Box::new(reply), checkpoint)
@@ -178,4 +180,40 @@ async fn native_resume_requires_confirmed_state_and_matching_storage() {
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::remove_file(dir.with_extension("db")).unwrap();
     std::fs::remove_file(dir.with_extension("db.lock")).unwrap();
+}
+
+#[tokio::test]
+async fn durable_output_survives_config_changes_and_preserves_missing_usage() {
+    let c = Client::in_memory().unwrap();
+    let s = setup(&c).await;
+    let job = admit(&c.db, s.id, &input(&s, "x")).unwrap().1.unwrap();
+    assert_eq!(s.result("x"), Err(Error::Conflict));
+    let Outcome::Confirmed(mut r, cp) = confirmed(false, None) else {
+        unreachable!()
+    };
+    r.usage.output_tokens = Some(0);
+    let result = job.finish(&c.db, Outcome::Confirmed(r, cp)).unwrap();
+    assert_eq!(result.output.usage.input_tokens, None);
+    assert_eq!(result.output.usage.output_tokens, Some(0));
+    assert_eq!(result.output.stop_reason, StopReason::EndTurn);
+    assert!(result.output.duration_ms.is_some());
+    s.configure(&SessionConfig {
+        instructions: "new instructions".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.result("x").unwrap(), result);
+    assert_eq!(s.result("missing"), Err(Error::NotFound));
+    let job = admit(&c.db, s.id, &input(&s, "y")).unwrap().1.unwrap();
+    let Outcome::Confirmed(mut r, cp) = confirmed(false, None) else {
+        unreachable!()
+    };
+    r.stop_reason = StopReason::MaxTokens;
+    let expected = Err(Error::Stopped(StopReason::MaxTokens));
+    assert_eq!(job.finish(&c.db, Outcome::Confirmed(r, cp)), expected);
+    assert_eq!(s.result("y"), expected);
+    let event = s.events().await.unwrap().pop().unwrap();
+    assert_eq!(event.kind, EventKind::Failed);
+    assert_eq!(event.data["stop_reason"], "max_tokens");
 }

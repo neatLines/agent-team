@@ -16,22 +16,13 @@ pub(crate) fn get_profile(c: &Connection, id: &str) -> Result<Profile, Error> {
         .unwrap_or_default())
 }
 
-/// Reasoning levels supported by the bundled ACP adapters.
-pub fn reasoning_efforts(adapter: &str) -> &'static [&'static str] {
-    match adapter {
-        "codex" => &[
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max",
-            "ultra",
-            "persistent",
-        ],
-        _ => &[],
+impl Profile {
+    pub fn adapter_id(&self) -> &str {
+        self.adapter
+            .as_deref()
+            .unwrap_or(crate::acp::adapters::DEFAULT_ADAPTER)
     }
 }
-
 impl Client {
     pub async fn profile(&self, id: &str) -> SdkResult<Profile> {
         let conn = self.db.lock().map_err(|_| ERR)?;
@@ -41,12 +32,11 @@ impl Client {
         if p.instructions.len() > 16000
             || !valid_model(&p.model)
             || (!p.reasoning_effort.is_empty()
-                && !reasoning_efforts(p.adapter.as_deref().unwrap_or("codex"))
-                    .contains(&p.reasoning_effort.as_str()))
+                && !reasoning_efforts(p.adapter_id()).contains(&p.reasoning_effort.as_str()))
             || p.timeout_seconds.is_some_and(|s| !(1..=86400).contains(&s))
             || p.adapter
                 .as_deref()
-                .is_some_and(|s| !matches!(s, "dsh" | "codex" | "mcode"))
+                .is_some_and(|s| capabilities(s).is_none())
         {
             return Err(BAD);
         }

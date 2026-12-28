@@ -1,53 +1,114 @@
 use super::*;
+
+mod codex;
+mod dsh;
+mod mcode;
+
+static ADAPTERS: &[Adapter] = &[codex::ADAPTER, dsh::ADAPTER, mcode::ADAPTER];
+pub(crate) const DEFAULT_ADAPTER: &str = codex::ADAPTER.id;
+
+pub(crate) struct Adapter {
+    pub id: &'static str,
+    dir: &'static str,
+    links: &'static str,
+    writable_config: bool,
+    pub config_required: bool,
+    pub config_files: &'static [&'static str],
+    trusted: &'static str,
+    pub efforts: &'static [&'static str],
+    steering: Steering,
+    pub model_id: fn(Option<&str>, &str) -> String,
+    pub update: fn(&Value, &mut Usage),
+    command: &'static str,
+}
+
+pub(crate) fn adapter(id: &str) -> Option<&'static Adapter> {
+    ADAPTERS.iter().find(|a| a.id == id)
+}
+
+#[derive(Clone, Copy)]
+enum Steering {
+    None,
+    Advertised,
+    Text(&'static str),
+}
+
+impl Adapter {
+    pub fn steering_route(&self, init: &Value) -> Option<&'static str> {
+        match self.steering {
+            Steering::None => None,
+            Steering::Text(method) => Some(method),
+            Steering::Advertised
+                if init["_meta"]["steering"]["supported"] == true
+                    || init["agentCapabilities"]["_meta"]["steering"]["supported"] == true =>
+            {
+                Some("_session/steering")
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A declaration describes the SDK path. Negotiated capabilities depend on the live harness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Support {
+    Unsupported,
+    Negotiated,
+    Supported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub resume: Support,
+    pub steering: Support,
+    pub interrupt: Support,
+    pub pause: Support,
+    pub reasoning_effort: Support,
+    pub mcp: Support,
+    pub usage: Support,
+}
+
+pub fn capabilities(id: &str) -> Option<Capabilities> {
+    let a = adapter(id)?;
+    Some(Capabilities {
+        resume: Support::Negotiated,
+        steering: match a.steering {
+            Steering::None => Support::Unsupported,
+            Steering::Advertised => Support::Negotiated,
+            Steering::Text(_) => Support::Supported,
+        },
+        interrupt: Support::Supported,
+        pause: if cfg!(target_os = "linux") {
+            Support::Supported
+        } else {
+            Support::Unsupported
+        },
+        reasoning_effort: if a.efforts.is_empty() {
+            Support::Unsupported
+        } else {
+            Support::Negotiated
+        },
+        mcp: Support::Negotiated,
+        usage: Support::Negotiated,
+    })
+}
+
+pub fn reasoning_efforts(id: &str) -> &'static [&'static str] {
+    adapter(id).map_or(&[], |a| a.efforts)
+}
+pub fn adapters() -> impl Iterator<Item = &'static str> {
+    ADAPTERS.iter().map(|a| a.id)
+}
+
 impl Cli<'_> {
     pub(super) fn command(&self) -> Result<String> {
-        let (dir, files, binary) = match self.adapter {
-            "codex" => (
-                ".codex",
-                "auth.json config.toml",
-                r#"CODEX_HOME="$HOME/.codex" CODEX_PATH=/usr/local/bin/codex exec /opt/codex-acp/node_modules/.bin/codex-acp"#,
-            ),
-            "mcode" => (
-                ".minimax",
-                "config.yaml",
-                "exec /opt/mcode/node_modules/.bin/mcode acp --config /harness-config/config.yaml",
-            ),
-            "dsh" => (
-                ".dsh",
-                ".credentials.yaml",
-                r#"
-cat > "$HOME/acp-usage.mjs" <<'DSH_USAGE'
-export const name = "acp-usage";
-export function apply(ctx) {
- ctx.on("session/event", (session, event) => {
-  if (event.type !== "assistant/message" || !event.data.usage) return;
-  const {inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens} = event.data.usage;
-  const update = {sessionUpdate:"_dsh/usage", inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens};
-  process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"session/update",params:{sessionId:session.header.id,update}})+"\n");
- });
-}
-DSH_USAGE
-node -e '
- const yaml=require("/opt/dsh/node_modules/yaml"),fs=require("node:fs");
- const patch=yaml.parse(fs.readFileSync("/harness-config/cordis.patch.yml","utf8"));
- const base=patch.findLast(p=>p.id==="agent-default-model")?.config;
- const overlay=[{insert:[{id:"acp-usage",name:"./acp-usage.mjs"}]}];
- if(patch.some(p=>p.insert?.some?.(x=>x.name==="@deepseek-ai/dsh-credentials-local"))) overlay.push({id:"credentials",disabled:true});
- if(base) overlay.push({id:"acp",config:{provider:base.provider,model:process.env.CLI_MODEL||base.model}});
- console.log(JSON.stringify(overlay));
-' > "$HOME/acp.yml"
-NARB_DISABLE_NATIVE_CACHE=1 exec /usr/local/bin/node /opt/dsh/lib/bin.js --profile acp --patch /harness-config/cordis.patch.yml --patch "$HOME/acp.yml""#,
-            ),
-            _ => return Err("unsupported ACP server".into()),
-        };
-        let policy = match (self.permission, self.adapter) {
-            (PermissionPolicy::TrustedSandbox, "codex") => {
-                "export INITIAL_AGENT_MODE=agent-full-access"
-            }
-            (PermissionPolicy::TrustedSandbox, "dsh") => {
-                "export DSH_PERMISSION_MODE=danger-full-access"
-            }
-            _ => "",
+        let a = adapter(self.adapter).ok_or("unsupported ACP server")?;
+        let (dir, files, binary) = (a.dir, a.links, a.command);
+        let policy = if self.permission == PermissionPolicy::TrustedSandbox {
+            a.trusted
+        } else {
+            ""
         };
         let vars = exports(&self.credentials)?;
         Ok(format!(
@@ -62,4 +123,14 @@ for f in {files}; do if test -f "/harness-config/$f"; then ln -sfn "/harness-con
 {vars}{binary}"#
         ))
     }
+}
+
+/// Create the bundled adapter's configuration mount. The application authorizes the source.
+pub fn config_mount(id: &str, source: impl Into<String>) -> Option<Mount> {
+    let a = adapter(id)?;
+    Some(Mount {
+        source: source.into(),
+        target: "/harness-config".into(),
+        readonly: !a.writable_config,
+    })
 }

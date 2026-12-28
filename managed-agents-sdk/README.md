@@ -54,12 +54,29 @@ export ADX_SERVER_ADDRESS=127.0.0.1:18444
 export ADX_TLS=0
 : "${ADX_TOKEN:?}" "${ACP_IMAGE:?}" "${ACP_CONFIG_PATH:?}" "${SDK_STATE_ROOT:?}"
 export SESSION_STATE_DIR="$(mktemp -d "$SDK_STATE_ROOT/session.XXXXXXXX")"
+# 只检查配置和 ADX，跳过创建会话和模型调用
+cargo run --locked -p managed-agents-sdk --example session -- --check
+
+# 提交消息、订阅事件、读取结果并续聊
 cargo run --locked -p managed-agents-sdk --example session
 ```
 
 示例默认使用 Codex。可设置 `ACP_ADAPTER=dsh` 或 `mcode` 并把对应镜像填入 `ACP_IMAGE`。`ACP_CONFIG_PATH` 是原生配置的宿主机目录，`ACP_MODEL` 可选。回环 HTTP 才使用 `ADX_TLS=0`。
 
 `SDK_STATE_ROOT` 和 `ACP_CONFIG_PATH` 必须在 ADX 允许的挂载范围内。示例显式选择 `TrustedSandbox`，仅用于可信的隔离测试环境。示例注册一个 Agent，创建新的 Session，发送两次消息，然后归档并尝试释放环境。预期先看到 `READY`，再看到 `maple-72`。模型可能改变回复格式。示例保留 SQLite 数据库供检查，每次启动都使用新的会话请求 ID。
+
+### 在执行前检查配置
+
+`sessions::adapters()` 枚举已编译进 SDK 的执行器。`capabilities(id)` 和 `reasoning_efforts(id)` 返回静态声明。`config_mount(id, source)` 根据执行器构造 `/harness-config` 挂载。宿主目录授权仍由应用决定。
+
+| 需要判断的事情 | 使用的接口 |
+| --- | --- |
+| 以当前 Agent 默认值执行候选配置 | `client.plan(agent_id, &config)` 不联网，不创建 Session |
+| 检查已有会话下一次执行的配置 | `session.plan()` 使用空闲会话的快照，不主动刷新 |
+| 检查本地文件及 ADX 连接 | `client.doctor(agent_id, &config).await` 或 `session.doctor().await` |
+| 查询本次进程实际声明的能力 | 在 `EventKind::Capabilities` 事件中读取 `resume`、`steering`、`http_mcp`、`reasoning_effort` |
+
+`doctor` 在计划解析成功后检查挂载目录、配置文件、凭据文件和 ADX 能力接口。`Check.mount_index` 指向配置中的挂载序号。`passed()` 表示已执行的检查均通过。镜像拉取、模型鉴权、真实挂载权限标为 `Deferred`。文件检查使用调用 SDK 的宿主进程权限。检查不创建沙箱，也不会替应用发起推理。完整调用见 [session.rs](examples/session.rs)。
 
 ### 验证中断恢复
 
@@ -104,7 +121,7 @@ async fn ask(client: &Client, config: &SessionConfig) -> managed_agents_sdk::Res
 | `SessionConfig` | 会话指令与工作区。由应用提供已授权的 `WorkspaceSpec { cwd, mounts }`。更新配置要求会话空闲 |
 | `Message.request_id` | 同一会话内的一次输入标识。相同 ID 和相同正文、会话指令、挂载、MCP 名称及地址复用原请求。MCP 请求头轮换不影响匹配。已结束的成功请求返回保存的结果 |
 | `Message.text` | 应用组织的本次输入。初次建立原生上下文或指令变化时，SDK 将 Profile 和 Session 指令作为前缀。业务提示、记忆和消息筛选交给应用 |
-| `MessageResult` | 成功回复，包含原输入 ID、正文、模型和答案 |
+| `MessageResult` | 成功回复，包含原输入 ID、正文，以及 `output` 中的模型、答案、`usage`、`duration_ms` 和 `stop_reason`。缺失的用量为 `None` |
 | `Activity` | 单条输入的最新状态、可见文本、工具及用量快照。用 `session.status(request_id)` 定点查询或 `client.activity(limit).await` 查询最近记录 |
 | `Event` | 带游标的持久记录，包含会话、可选输入 ID、时间、类型和内容。见[事件定义](src/sessions/events.rs) |
 
@@ -134,7 +151,9 @@ async fn observe(s: &Session, cursor: Option<i64>) -> managed_agents_sdk::Result
 }
 ```
 
-`submit` 返回 SDK 已接收的回执，`prompt_sent` 表示已写入执行器输入流。查询旧输入优先使用 `status`，若游标已越过其终态，订阅不会重复发送。`events_after(Some(cursor)).await` 每页最多 100 条。`subscribe` 按相同游标补读后继续跟随，关闭会话后结束。实时片段通过 `send_stream` 查看。事件只记录 ACP 可见的阶段性输出、工具种类、控制和处理结果。
+`submit` 返回 SDK 已接收的回执，`prompt_sent` 表示已写入执行器输入流。查询进度使用 `status`，读取已保存的回复使用 `session.result(request_id)`。后者不重新提交输入，执行中返回 `Conflict`，找不到返回 `NotFound`。若游标已越过其终态，订阅不会重复发送。`events_after(Some(cursor)).await` 每页最多 100 条。`subscribe` 按相同游标补读后继续跟随，关闭会话后结束。实时片段通过 `send_stream` 查看。工具事件通过 `call_id` 关联同一次调用。`update` 区分初次通知与更新，`status` 仅在执行器上报时存在。
+
+静态配置错误可按 `Error::Configuration(ConfigIssue)` 区分。环境准备或释放失败使用 `Error::Environment`。可识别的非正常结束，如 `max_tokens`、`refusal`，使用 `Error::Stopped(StopReason)`。`Unknown` 仍表示没有可信的最终结果，不能据此重发有外部副作用的消息。
 
 ## 运行配置与恢复
 
@@ -150,6 +169,8 @@ async fn observe(s: &Session, cursor: Option<i64>) -> managed_agents_sdk::Result
 | `idle_seconds` / `pause_ttl_seconds` | 创建 ADX 环境时使用的空闲阈值和暂停保留时间，默认 180 秒、86400 秒 |
 | `timeout_seconds` | 应用可选的执行时限（正整数秒）。Profile 也可设置 1 至 86400 秒。仅设置一项时使用该值，两项都设置时取较短值，均为 `None` 时不限时 |
 | `proxy` | 可选的沙箱 HTTP 代理地址，传给支持代理环境变量的程序 |
+
+创建环境前，SDK 将创建请求身份和规格持久化至绑定目录。重启后按需核对未完成的创建和释放操作。受理过的用户输入不会随环境请求重放。见[创建响应丢失时的处理](DESIGN.md#创建请求的响应丢了怎么办)。
 
 每次独立推理启动一次 CLI，运行中追加的指令复用当前进程。中断、暂停和恢复使用原消息的 `request_id`。过期操作返回冲突或找不到请求。宿主重启后，之前无法确认的输入标为 `unknown`。应用需要核对外部副作用。
 

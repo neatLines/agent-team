@@ -1,6 +1,6 @@
 //! Opt-in real model check. Only the freshly created binding directory is released.
 use managed_agents_sdk::sessions::{
-    Agent, Client, Message, Mount, RuntimeConfig, SessionConfig, SessionInput, WorkspaceSpec,
+    Agent, Client, Message, RuntimeConfig, SessionConfig, SessionInput, WorkspaceSpec, config_mount,
 };
 use std::{env, path::PathBuf};
 #[tokio::test]
@@ -45,11 +45,10 @@ async fn native_cancel_and_recreate() -> managed_agents_sdk::Result<()> {
     session
         .configure(&SessionConfig {
             workspace: WorkspaceSpec {
-                mounts: vec![Mount {
-                    source: env::var("ACP_CONFIG_PATH")?,
-                    target: "/harness-config".into(),
-                    readonly: adapter != "codex",
-                }],
+                mounts: vec![
+                    config_mount(&adapter, env::var("ACP_CONFIG_PATH")?)
+                        .ok_or("unknown adapter")?,
+                ],
                 ..Default::default()
             },
             ..Default::default()
@@ -57,13 +56,21 @@ async fn native_cancel_and_recreate() -> managed_agents_sdk::Result<()> {
         .await?;
     let replies = async {
         use managed_agents_sdk::sessions::EventKind;
+        let report = session.doctor().await?;
+        if !report.passed() {
+            return Err(format!("preflight checks failed: {:?}", report.checks).into());
+        }
+        println!("preflight passed");
         let label = uuid::Uuid::new_v4().simple().to_string()[..10].to_owned();
-        session
+        let first = session
             .send(&Message::new(
                 "first",
                 format!("Remember label {label} without tools or files. Say only READY."),
             ))
             .await?;
+        if session.result("first")? != first || first.output.duration_ms.is_none() {
+            return Err("missing durable structured result".into());
+        }
         println!("seed completed");
         let mut events = session.subscribe(None)?;
         session
@@ -122,7 +129,13 @@ async fn native_cancel_and_recreate() -> managed_agents_sdk::Result<()> {
                 && e.kind == EventKind::EnvironmentReady
                 && e.data["reused"] == false
         });
-        if !stopped
+        let negotiated = history.iter().any(|e| {
+            e.request_id.as_deref() == Some("third")
+                && e.kind == EventKind::Capabilities
+                && e.data["resume"] == true
+        });
+        if !negotiated
+            || !stopped
             || !confirmed
             || !resumed
             || !recreated

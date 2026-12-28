@@ -48,7 +48,13 @@ mod live;
 mod native;
 mod profiles;
 mod runtime;
-pub use profiles::{Profile, reasoning_efforts};
+pub use crate::acp::adapters::{
+    Capabilities, Support, adapters, capabilities, config_mount, reasoning_efforts,
+};
+pub use profiles::Profile;
+mod plan;
+pub use crate::acp::{StopReason, Usage};
+pub use plan::*;
 pub fn valid_model(m: &str) -> bool {
     m.len() <= 192
         && !m.starts_with("-")
@@ -87,16 +93,15 @@ struct RunInput {
     pub message: String,
 }
 pub use crate::{Mount, WorkspaceSpec};
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-struct RunContext {
-    pub workspace: WorkspaceSpec,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub mcp_servers: Vec<crate::McpServer>,
-    pub instructions: String,
-}
+type RunContext = SessionConfig;
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModelOutput {
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub stop_reason: StopReason,
     pub answer: String,
     pub model: String,
 }
@@ -127,6 +132,9 @@ pub struct Activity {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Error {
     Invalid,
+    Configuration(ConfigIssue),
+    Environment,
+    Stopped(StopReason),
     Conflict,
     NotFound,
     Forbidden,
@@ -142,6 +150,9 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Configuration(issue) => return write!(f, "invalid configuration ({issue:?})"),
+            Self::Environment => "ADX environment preparation failed",
+            Self::Stopped(reason) => return write!(f, "harness stopped ({reason:?})"),
             Self::Invalid => "invalid input",
             Self::Conflict => "conflicting request",
             Self::NotFound => "not found",
