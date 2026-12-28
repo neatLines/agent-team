@@ -5,12 +5,14 @@ use managed_agents_sdk::sessions::{
 use std::{env, path::PathBuf};
 #[tokio::main]
 async fn main() -> managed_agents_sdk::Result<()> {
+    let adapter = env::var("ACP_ADAPTER").unwrap_or_else(|_| "codex".into());
     let state = PathBuf::from(env::var("SESSION_STATE_DIR")?);
     std::fs::create_dir_all(&state)?;
     let client = Client::open_with_config(
         state.join("sessions.db"),
         RuntimeConfig {
-            images: [("pi".into(), env::var("PI_IMAGE")?)].into(),
+            images: [(adapter.clone(), env::var("ACP_IMAGE")?)].into(),
+            permission: managed_agents_sdk::PermissionPolicy::TrustedSandbox,
             bindings: state.join("bindings"),
             proxy: env::var("MANAGED_AGENTS_PROXY").ok(),
             ..Default::default()
@@ -20,6 +22,16 @@ async fn main() -> managed_agents_sdk::Result<()> {
         .register(&Agent {
             id: "writer".into(),
         })
+        .await?;
+    client
+        .configure(
+            &agent.id,
+            &managed_agents_sdk::sessions::Profile {
+                adapter: Some(adapter.clone()),
+                model: env::var("ACP_MODEL").unwrap_or_default(),
+                ..Default::default()
+            },
+        )
         .await?;
     let session = client
         .session(&SessionInput {
@@ -31,9 +43,9 @@ async fn main() -> managed_agents_sdk::Result<()> {
         .configure(&SessionConfig {
             workspace: WorkspaceSpec {
                 mounts: vec![Mount {
-                    source: env::var("PI_CONFIG_PATH")?,
+                    source: env::var("ACP_CONFIG_PATH")?,
                     target: "/harness-config".into(),
-                    readonly: true,
+                    readonly: adapter != "codex",
                 }],
                 ..Default::default()
             },
@@ -44,7 +56,7 @@ async fn main() -> managed_agents_sdk::Result<()> {
         let first = session
             .send(&Message::new(
                 "first",
-                "Remember the label maple-72. Reply only READY.",
+                "Execute the shell command printf READY once. Remember the label maple-72. Reply only READY.",
             ))
             .await?;
         println!("{}", first.output.answer);

@@ -298,7 +298,7 @@ pub(super) fn default_config(db: &Connection, harness: &str) -> Result<Option<i6
 }
 
 pub(super) fn seed(db: &mut Connection) -> Result<()> {
-    for harness in ["pi", "dsh", "codex", "mcode"] {
+    for harness in ["dsh", "codex", "mcode"] {
         if let Ok(source) = std::env::var(format!("TEAM_{}_CONFIG", harness.to_ascii_uppercase()))
             && default_config(db, harness)?.is_none()
         {
@@ -325,8 +325,6 @@ fn unregister(db: &Connection, id: i64) -> Result<StatusCode> {
                 WHERE json_extract(g.value,'$.id')=?1
             UNION ALL SELECT 1 FROM rooms r,json_each(r.body,'$.resources') g
                 WHERE json_extract(g.value,'$.id')=?1
-            UNION ALL SELECT 1 FROM tasks t,json_each(t.body,'$.input.resources') g
-                WHERE json_extract(g.value,'$.id')=?1 AND json_extract(t.body,'$.stage')!='done'
         )",
             [id],
             |r| r.get(0),
@@ -415,7 +413,7 @@ mod tests {
             assert!(bindings::validate(&db, &grant(mode), None).is_err())
         }
         assert!(bindings::validate(&db, &grant("use"), Some(id)).is_err());
-        assert!(bindings::config(&db, &mut ctx, Some(id), "pi").is_err());
+        assert!(bindings::config(&db, &mut ctx, Some(id), "codex").is_err());
         for _ in 0..2 {
             bindings::merge(&db, &mut ctx, &grant("use"), None).unwrap();
         }
@@ -432,7 +430,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         init(&db).unwrap();
         db.execute_batch(
-            r#"CREATE TABLE tasks(body TEXT);
+            r#"
  CREATE TABLE staff(body TEXT);
  CREATE TABLE rooms(body TEXT);
  INSERT INTO resources(name,kind,source,path) VALUES('Docs','managed','','/tmp/unused');

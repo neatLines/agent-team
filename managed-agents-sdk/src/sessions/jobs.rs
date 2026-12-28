@@ -1,6 +1,6 @@
 use super::*;
 use crate::Control;
-use std::time::Instant;
+use std::time::Duration;
 pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
     // Keep the existing session exclusion and startup recovery checks on message_results.
     conn.execute_batch(
@@ -15,55 +15,11 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-fn admitted(
-    db: &Db,
-    session: i64,
-    request: &str,
-    message: &str,
-    context: &str,
-) -> Result<Option<i64>, Error> {
-    let conn = db.lock().map_err(|_| ERR)?;
-    let row: Option<(i64, bool)> = conn
-        .query_row(
-            "SELECT r.id,r.message=?3 AND c.body=?4
-         FROM runs r JOIN run_context c ON r.id=c.run
-         WHERE r.sid=?1 AND r.request=?2",
-            params![session, request, message, context],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| ERR)?;
-    match row {
-        Some((id, true)) => Ok(Some(id)),
-        Some((_, false)) => Err(Error::Conflict),
-        None => Ok(None),
-    }
-}
-
 impl Client {
     pub(super) async fn submit(&self, session: i64, input: &RunInput) -> SdkResult<i64> {
-        let db = &self.db;
-        let request = &input.request_id;
-        let message = &input.message;
-        let context = serde_json::to_string(&input.context).map_err(|_| ERR)?;
-        let existing = || admitted(db, session, request, message, &context);
-        if let Some(id) = existing()? {
-            return Ok(id);
-        }
-        let sdk = self.clone();
-        let input = input.clone();
-        let worker = tokio::spawn(async move { sdk.run_owned(session, input).await });
-        while !worker.is_finished() {
-            if let Some(id) = existing()? {
-                return Ok(id);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let result = worker.await.map_err(|_| ERR)?;
-        if let Some(id) = existing()? {
-            return Ok(id);
-        }
-        Err(result.err().unwrap_or(ERR))
+        let (id, worker) = runtime::start(self.db.clone(), session, input, Box::new(|_| None))?;
+        drop(worker);
+        Ok(id)
     }
     pub(super) async fn pause(&self, id: i64) -> SdkResult<()> {
         transition(&self.db, id, "pending", "pausing")
@@ -99,12 +55,7 @@ pub(crate) fn finish(db: &Db, id: i64) {
     }
 }
 
-pub fn control(db: &Db, id: i64, start: Instant, default_secs: u64) -> Control {
-    let limit = db
-        .runtime
-        .timeout_seconds
-        .unwrap_or(default_secs)
-        .min(default_secs);
+pub fn control(db: &Db, id: i64, elapsed: Duration, limit: Option<u64>) -> Control {
     let Ok(conn) = db.lock() else {
         return Control::Stop;
     };
@@ -116,7 +67,7 @@ pub fn control(db: &Db, id: i64, start: Instant, default_secs: u64) -> Control {
     ) else {
         return Control::Stop;
     };
-    if start.elapsed().as_secs() >= limit {
+    if limit.is_some_and(|seconds| elapsed.as_secs() >= seconds) {
         let _ = conn.execute(
             "UPDATE run_controls SET phase='timed_out' WHERE run=?",
             [id],
@@ -140,7 +91,6 @@ pub fn acknowledge(db: &Db, id: i64, paused: bool) {
 mod tests {
     use super::*;
 
-    use std::time::Duration;
     fn fixture() -> Db {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
@@ -189,11 +139,49 @@ mod tests {
         assert_eq!(client.pause(1).await.unwrap_err(), Error::Conflict);
     }
 
+    #[test]
+    fn only_explicit_deadlines_stop_execution() {
+        let db = fixture();
+        let mut settings = RuntimeConfig::default();
+        let mut profile = Profile::default();
+        let unlimited = settings.execution_limit(&profile);
+        assert_eq!(unlimited, None);
+        assert_eq!(
+            control(&db, 1, Duration::from_secs(100000), unlimited),
+            Control::Run
+        );
+        settings.timeout_seconds = Some(3600);
+        let hour = settings.execution_limit(&profile);
+        assert_eq!(hour, Some(3600));
+        assert_eq!(
+            control(&db, 1, Duration::from_secs(601), hour),
+            Control::Run
+        );
+        profile.timeout_seconds = Some(5400);
+        assert_eq!(settings.execution_limit(&profile), hour);
+        profile.timeout_seconds = Some(1200);
+        assert_eq!(settings.execution_limit(&profile), Some(1200));
+        settings.timeout_seconds = None;
+        assert_eq!(settings.execution_limit(&profile), Some(1200));
+        assert_eq!(
+            control(&db, 1, Duration::from_secs(3600), hour),
+            Control::Stop
+        );
+        let phase: String = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT phase FROM run_controls WHERE run=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(phase, "timed_out");
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn controls_acknowledge_guest_and_expire() {
         let db = fixture();
-        let tick = || control(&db, 1, Instant::now(), 60);
+        let tick = || control(&db, 1, Duration::from_secs(7200), None);
         transition(&db, 1, "pending", "pausing").unwrap();
         assert_eq!(tick(), Control::Pause);
         acknowledge(&db, 1, true);
@@ -201,7 +189,7 @@ mod tests {
         assert_eq!(tick(), Control::Run);
         acknowledge(&db, 1, false);
         assert_eq!(
-            control(&db, 1, Instant::now() - Duration::from_secs(61), 60),
+            control(&db, 1, Duration::from_secs(61), Some(60)),
             Control::Stop
         );
     }
@@ -229,15 +217,16 @@ mod session_api {
         let session = client.get_session(17).unwrap();
 
         assert_eq!(client.get_session(999).unwrap_err(), Error::NotFound);
-        let row = client.activity().await.unwrap().pop().unwrap();
+        let row = client.activity(100).await.unwrap().pop().unwrap();
         assert_eq!(row.session, 17);
         assert!(serde_json::to_value(row).unwrap().get("id").is_none());
-        session.interrupt().await.unwrap();
-        assert_eq!(client.activity().await.unwrap()[0].status, "cancelling");
+        assert_eq!(session.interrupt("previous").await, Err(Error::NotFound));
+        session.interrupt("msg").await.unwrap();
+        assert_eq!(client.activity(100).await.unwrap()[0].status, "cancelling");
     }
 
     #[tokio::test]
-    async fn session_settings_survive_reopen_without_carrying_message_memory() {
+    async fn session_settings_survive_reopen() {
         let client = Client::in_memory().unwrap();
         client.register(&Agent { id: "a".into() }).await.unwrap();
         let spec = SessionInput {
@@ -251,16 +240,13 @@ mod session_api {
         })
         .await
         .unwrap();
-        let mut msg = Message::new("one", "hello");
-        msg.memory.push("one-time".into());
-        assert_eq!(s.input(&msg).unwrap().context.memory, ["one-time"]);
         let next = client
             .session(&spec)
             .await
             .unwrap()
             .input(&Message::new("two", "next"))
             .unwrap();
-        assert!(next.context.memory.is_empty());
+
         assert_eq!(next.context.instructions, "guide");
     }
 }

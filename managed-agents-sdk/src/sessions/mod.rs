@@ -8,10 +8,22 @@ pub struct RuntimeConfig {
     pub capacity: crate::Capacity,
     pub images: BTreeMap<String, String>,
     pub bindings: PathBuf,
+    /// ADX-accessible host root. Defaults to the native subdirectory of bindings.
+    pub native_root: Option<PathBuf>,
+    pub permission: crate::PermissionPolicy,
     pub idle_seconds: u64,
     pub pause_ttl_seconds: u64,
+    /// Optional wall-clock cap. Without a profile or runtime cap, execution is unlimited.
     pub timeout_seconds: Option<u64>,
     pub proxy: Option<String>,
+}
+impl RuntimeConfig {
+    fn execution_limit(&self, profile: &Profile) -> Option<u64> {
+        self.timeout_seconds
+            .into_iter()
+            .chain(profile.timeout_seconds)
+            .min()
+    }
 }
 impl Default for RuntimeConfig {
     fn default() -> Self {
@@ -19,6 +31,8 @@ impl Default for RuntimeConfig {
             capacity: crate::Capacity::default(),
             images: BTreeMap::new(),
             bindings: ".agent-env".into(),
+            native_root: None,
+            permission: Default::default(),
             idle_seconds: 180,
             pause_ttl_seconds: 86400,
             timeout_seconds: None,
@@ -26,12 +40,15 @@ impl Default for RuntimeConfig {
         }
     }
 }
+mod events;
+pub use events::{Event, EventKind};
 mod lease;
 pub use lease::release_all;
 mod live;
+mod native;
 mod profiles;
 mod runtime;
-pub use profiles::Profile;
+pub use profiles::{Profile, reasoning_efforts};
 pub fn valid_model(m: &str) -> bool {
     m.len() <= 192
         && !m.starts_with("-")
@@ -61,7 +78,7 @@ pub struct SessionInput {
     pub agent_id: String,
 }
 mod session;
-pub use session::{CommandOutput, Message, Session, SessionConfig};
+pub use session::{CommandOutput, EnvironmentHandle, Message, Receipt, Session, SessionConfig};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RunInput {
     #[serde(default)]
@@ -74,15 +91,9 @@ pub use crate::{Mount, WorkspaceSpec};
 #[serde(default)]
 struct RunContext {
     pub workspace: WorkspaceSpec,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<crate::McpServer>,
     pub instructions: String,
-    pub memory: Vec<String>,
-    pub messages: Vec<ExternalMessage>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ExternalMessage {
-    pub id: String,
-    pub author: String,
-    pub content: String,
 }
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModelOutput {
@@ -90,9 +101,8 @@ pub struct ModelOutput {
     pub model: String,
 }
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
-pub struct Event {
+pub struct MessageResult {
     pub session_id: i64,
-    pub thread_id: String,
     pub request_id: String,
     pub message: String,
     pub output: ModelOutput,
@@ -102,6 +112,7 @@ pub struct Activity {
     #[serde(default)]
     pub tools: Vec<serde_json::Value>,
     pub status: String,
+    pub reason: Option<String>,
     pub text: String,
     pub model: String,
     pub input: i64,
@@ -111,7 +122,6 @@ pub struct Activity {
     pub session: i64,
     pub request: String,
     pub started: i64,
-    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -122,6 +132,10 @@ pub enum Error {
     Forbidden,
     Unsupported,
     Harness,
+    Cancelled,
+    TimedOut,
+    Unknown,
+    RecoveryRequired,
     Unavailable,
     Internal,
 }
@@ -133,6 +147,10 @@ impl std::fmt::Display for Error {
             Self::NotFound => "not found",
             Self::Forbidden => "operation not permitted",
             Self::Unsupported => "unsupported operation",
+            Self::RecoveryRequired => "native context recovery requires attention",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "execution timed out",
+            Self::Unknown => "execution outcome unknown",
             Self::Harness => "adapter failed",
             Self::Unavailable => "execution unavailable",
             Self::Internal => "internal session failure",
@@ -163,7 +181,7 @@ const SCHEMA:&str="PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY NOT NULL);
  CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY AUTOINCREMENT, request TEXT UNIQUE NOT NULL,agent TEXT NOT NULL REFERENCES agents(id),config TEXT NOT NULL DEFAULT '{}',env_key TEXT NOT NULL UNIQUE DEFAULT(lower(hex(randomblob(16)))));
  CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT,sid INTEGER REFERENCES sessions(id),request TEXT,message TEXT,UNIQUE(sid,request));
- CREATE TABLE IF NOT EXISTS live(run INTEGER PRIMARY KEY REFERENCES runs(id),started REAL DEFAULT (julianday('now')),elapsed INTEGER,text TEXT DEFAULT '',model TEXT DEFAULT '',input INTEGER DEFAULT 0,output INTEGER DEFAULT 0,cost REAL,tools TEXT DEFAULT '[]');
+ CREATE TABLE IF NOT EXISTS live(run INTEGER PRIMARY KEY REFERENCES runs(id),started REAL DEFAULT (julianday('now')),elapsed INTEGER,text TEXT DEFAULT '',model TEXT DEFAULT '',input INTEGER DEFAULT 0,output INTEGER DEFAULT 0,tools TEXT DEFAULT '[]');
  CREATE TABLE IF NOT EXISTS profiles(agent TEXT PRIMARY KEY REFERENCES agents(id),body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS archives(sid INTEGER PRIMARY KEY REFERENCES sessions(id));
  CREATE TABLE IF NOT EXISTS run_context(run INTEGER PRIMARY KEY REFERENCES runs(id),body TEXT NOT NULL);
@@ -173,9 +191,11 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)?;
 
     jobs::init(conn)?;
+    conn.execute_batch(events::SCHEMA)?;
+    conn.execute("INSERT OR IGNORE INTO session_profiles SELECT s.id,coalesce(p.body,'{}') FROM sessions s LEFT JOIN profiles p ON p.agent=s.agent",[])?;
     conn.execute("UPDATE live SET elapsed=cast((julianday('now')-started)*86400000 as integer) WHERE elapsed IS NULL",[])?;
     conn.execute(
-        "UPDATE message_results SET state='unknown' WHERE state IN ('pending','cancelling')",
+        "UPDATE message_results SET state='unknown',result=json_object('reason','owner_restarted') WHERE state IN ('pending','cancelling')",
         [],
     )?;
     Ok(())
@@ -199,6 +219,12 @@ impl Client {
         path: impl AsRef<Path>,
         runtime: RuntimeConfig,
     ) -> std::io::Result<Self> {
+        if runtime.timeout_seconds == Some(0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "timeout_seconds must be positive when set",
+            ));
+        }
         let path = path.as_ref();
         let lock = File::options()
             .create(true)
@@ -276,35 +302,8 @@ impl Client {
             client: self.clone(),
         })
     }
-
-    async fn run_owned(&self, id: i64, input: RunInput) -> SdkResult<Event> {
-        let db = self.db.clone();
-        if input.message.trim().is_empty() || input.request_id.trim().is_empty() {
-            return Err(Error::Invalid);
-        }
-        runtime::run(db, id, input).await
-    }
-
-    async fn events(&self, id: i64, after: i64) -> SdkResult<Vec<Event>> {
-        let conn = self.db.lock().map_err(|_| ERR)?;
-        conn.query_row("SELECT 1 FROM sessions WHERE id=?", [id], |_| Ok(()))
-            .optional()
-            .map_err(|_| ERR)?
-            .ok_or(Error::NotFound)?;
-
-        let mut stmt = conn
-        .prepare("SELECT r.request,r.message,p.result FROM runs r JOIN message_results p ON r.id=p.run WHERE r.sid=? AND r.id>? AND p.state='done' ORDER BY r.id LIMIT 100")
-        .map_err(|_| ERR)?;
-        let rows = stmt
-            .query_map([id, after], |r| {
-                let out = serde_json::from_str(&r.get::<_, String>(2)?)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                Ok(event(id, r.get(0)?, r.get(1)?, out))
-            })
-            .map_err(|_| ERR)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| ERR)
-    }
 }
+
 fn env_key(c: &Connection, id: i64) -> SdkResult<String> {
     c.query_row("SELECT env_key FROM sessions WHERE id=?", [id], |r| {
         r.get(0)
@@ -313,23 +312,13 @@ fn env_key(c: &Connection, id: i64) -> SdkResult<String> {
     .map_err(|_| ERR)?
     .ok_or(Error::NotFound)
 }
-fn event(session_id: i64, request_id: String, message: String, output: ModelOutput) -> Event {
-    Event {
-        session_id,
-        request_id,
-        thread_id: "main".into(),
-        message,
-        output,
-    }
-}
-
 #[cfg(test)]
 mod integration {
     use super::*;
     fn fixture() -> Client {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
-        // Seed confirmed Pi results so replay tests never contact the provider.
+        // Seed confirmed ACP results so replay tests never contact the provider.
         conn.execute_batch(r#"INSERT INTO agents VALUES('a'),('max');
             INSERT INTO sessions(id,request,agent) VALUES(1,'s','a'),(2,'task1','max');
             INSERT INTO runs VALUES(1,1,'r','test'),(2,1,'next','changed'),(3,2,'r','one');
@@ -358,10 +347,7 @@ mod integration {
         assert_eq!(session.send(&input).await.unwrap_err(), Error::Conflict);
         input.request_id = "next".into();
         let next = session.send(&input).await.unwrap();
-        assert_eq!(
-            session.events_after(Some(&first.request_id)).await.unwrap(),
-            vec![next]
-        );
+        assert_eq!(next.output.answer, "ok");
     }
     #[tokio::test]
     async fn immutable_agents_and_separate_histories() {
@@ -395,7 +381,7 @@ mod integration {
         assert_eq!(c.session(&spec).await.unwrap().agent, a);
         assert_ne!(first.id, second.id);
         first.send(&Message::new("r", "one")).await.unwrap();
-        assert!(second.events().await.unwrap().is_empty());
+        assert_eq!(second.events().await.unwrap().len(), 1);
     }
 }
 
@@ -461,10 +447,22 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn explicit_hour_is_not_capped_by_an_implicit_deadline() {
+        let c = Client::in_memory().unwrap();
+        c.register(&Agent { id: "dev".into() }).await.unwrap();
+        let p = Profile {
+            timeout_seconds: Some(3600),
+            ..Default::default()
+        };
+        c.configure("dev", &p).await.unwrap();
+        assert_eq!(c.profile("dev").await.unwrap().timeout_seconds, Some(3600));
+    }
+
+    #[tokio::test]
     async fn builtin_adapters_are_configurable() {
         let c = Client::in_memory().unwrap();
         c.register(&Agent { id: "dev".into() }).await.unwrap();
-        for adapter in ["pi", "dsh", "codex", "mcode"] {
+        for adapter in ["dsh", "codex", "mcode"] {
             let p = Profile {
                 adapter: Some(adapter.into()),
                 ..Default::default()

@@ -20,7 +20,7 @@ config="$HOME/.config/agent-team"
 set -a
 source "${ADX_ENV_FILE:-$config/adx.env}"
 set +a
-: "${ADX_SERVER_ADDRESS:?}" "${ADX_TOKEN:?}" "${TEAM_PI_IMAGE:?}"
+: "${ADX_SERVER_ADDRESS:?}" "${ADX_TOKEN:?}"
 
 endpoint=$(tailscale status --json | node -e '
 const status=JSON.parse(require("fs").readFileSync(0))
@@ -63,10 +63,10 @@ mounts=(--mount "type=bind,src=$state,dst=/state"
 exec docker run -d --name "$container" --restart unless-stopped \
   --network host --init --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
   --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m "${mounts[@]}" \
-  -e TEAM_TAILSCALE_IP -e TEAM_TAILSCALE_DNS -e TEAM_WEB_PORT \
+  -e TEAM_TAILSCALE_IP -e TEAM_TAILSCALE_DNS -e TEAM_WEB_PORT -e TEAM_MCP_ADDR \
   -e TEAM_MOUNT_ROOT -e TEAM_RESOURCE_ROOTS \
-  -e TEAM_PI_CONFIG -e TEAM_DSH_CONFIG -e TEAM_CODEX_CONFIG -e TEAM_MCODE_CONFIG \
+  -e TEAM_DSH_CONFIG -e TEAM_CODEX_CONFIG -e TEAM_MCODE_CONFIG \
   -e ADX_SERVER_ADDRESS -e ADX_TLS -e ADX_TOKEN \
-  -e MANAGED_AGENTS_PROXY -e TEAM_PI_IMAGE -e TEAM_DSH_IMAGE -e TEAM_CODEX_IMAGE -e TEAM_MCODE_IMAGE \
-  -e TEAM_CPU_MILLIS -e TEAM_MEMORY_MIB -e TEAM_IDLE_SECONDS -e TEAM_PAUSE_TTL_SECONDS -e TEAM_RUN_TIMEOUT_SECONDS \
+  -e MANAGED_AGENTS_PROXY -e TEAM_DSH_IMAGE -e TEAM_CODEX_IMAGE -e TEAM_MCODE_IMAGE \
+  -e TEAM_CPU_MILLIS -e TEAM_MEMORY_MIB -e TEAM_CPU_LIMIT_MILLIS -e TEAM_MEMORY_LIMIT_MIB -e TEAM_IDLE_SECONDS -e TEAM_PAUSE_TTL_SECONDS -e TEAM_RUN_TIMEOUT_SECONDS \
   -e NO_PROXY=127.0.0.1,localhost -e no_proxy=127.0.0.1,localhost "$image"

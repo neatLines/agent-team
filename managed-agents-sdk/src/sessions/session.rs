@@ -22,6 +22,8 @@ impl std::fmt::Debug for Session {
 #[serde(default, deny_unknown_fields)]
 pub struct SessionConfig {
     pub workspace: WorkspaceSpec,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<crate::McpServer>,
     pub instructions: String,
 }
 
@@ -30,17 +32,20 @@ pub struct SessionConfig {
 pub struct Message {
     pub request_id: String,
     pub text: String,
-    pub memory: Vec<String>,
-    pub messages: Vec<ExternalMessage>,
 }
 impl Message {
     pub fn new(request_id: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             request_id: request_id.into(),
             text: text.into(),
-            ..Self::default()
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub session_id: i64,
+    pub request_id: String,
 }
 
 impl Client {
@@ -63,7 +68,8 @@ impl Session {
     /// Update durable instructions and mounts while idle. Unchanged settings are a no-op.
     pub async fn configure(&self, config: &SessionConfig) -> SdkResult<()> {
         let body = serde_json::to_string(config).map_err(|_| ERR)?;
-        let c = self.client.db.lock().map_err(|_| ERR)?;
+        let mut guard = self.client.db.lock().map_err(|_| ERR)?;
+        let c = guard.transaction().map_err(|_| ERR)?;
         let current: String = c
             .query_row("SELECT config FROM sessions WHERE id=?", [self.id], |r| {
                 r.get(0)
@@ -75,12 +81,30 @@ impl Session {
             return Ok(());
         }
         live::idle(&c, self.id)?;
+        let mut before: SessionConfig = serde_json::from_str(&current).map_err(|_| ERR)?;
+        let mut after = config.clone();
+        for server in before
+            .mcp_servers
+            .iter_mut()
+            .chain(after.mcp_servers.iter_mut())
+        {
+            server.headers.clear();
+        }
         c.execute(
             "UPDATE sessions SET config=? WHERE id=?",
             params![body, self.id],
         )
         .map_err(|_| ERR)?;
-        Ok(())
+        if before != after {
+            events::record(
+                &c,
+                self.id,
+                None,
+                EventKind::Configured,
+                serde_json::json!({}),
+            )?;
+        }
+        c.commit().map_err(|_| ERR)
     }
     pub fn config(&self) -> SdkResult<SessionConfig> {
         let c = self.client.db.lock().map_err(|_| ERR)?;
@@ -88,6 +112,7 @@ impl Session {
     }
     pub(super) fn input(&self, message: &Message) -> SdkResult<RunInput> {
         let SessionConfig {
+            mcp_servers,
             workspace,
             instructions,
         } = self.config()?;
@@ -95,53 +120,72 @@ impl Session {
             request_id: message.request_id.clone(),
             message: message.text.clone(),
             context: RunContext {
+                mcp_servers,
                 workspace,
                 instructions,
-                memory: message.memory.clone(),
-                messages: message.messages.clone(),
             },
         })
     }
-    pub async fn send(&self, message: &Message) -> SdkResult<Event> {
-        self.client.run_owned(self.id, self.input(message)?).await
+    pub async fn submit(&self, message: &Message) -> SdkResult<Receipt> {
+        self.client.submit(self.id, &self.input(message)?).await?;
+        Ok(Receipt {
+            session_id: self.id,
+            request_id: message.request_id.clone(),
+        })
     }
-    /// Stream snapshots of this message until completion, interruption or failure.
+    pub async fn send(&self, message: &Message) -> SdkResult<MessageResult> {
+        self.send_interactive(message, Box::new(|_| None)).await
+    }
+    /// Callbacks run on the blocking worker. Offer input only on a steerable poll.
+    pub async fn send_interactive(
+        &self,
+        message: &Message,
+        listener: crate::Listener,
+    ) -> SdkResult<MessageResult> {
+        runtime::send(
+            self.client.db.clone(),
+            self.id,
+            &self.input(message)?,
+            listener,
+        )
+        .await
+    }
     pub async fn send_stream(&self, message: &Message) -> SdkResult<mpsc::Receiver<Activity>> {
         let id = self.client.submit(self.id, &self.input(message)?).await?;
         self.client.watch(id).await
     }
-    pub async fn events(&self) -> SdkResult<Vec<Event>> {
-        self.events_after(None).await
-    }
-    /// Read up to 100 successful messages, optionally following a prior request ID.
-    pub async fn events_after(&self, request: Option<&str>) -> SdkResult<Vec<Event>> {
-        let after = if let Some(request) = request {
-            let c = self.client.db.lock().map_err(|_| ERR)?;
-            c.query_row(
+    fn input_id(&self, request: &str) -> SdkResult<i64> {
+        self.client
+            .db
+            .lock()
+            .map_err(|_| ERR)?
+            .query_row(
                 "SELECT id FROM runs WHERE sid=? AND request=?",
                 params![self.id, request],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(|_| ERR)?
-            .ok_or(Error::NotFound)?
-        } else {
-            0
-        };
-        self.client.events(self.id, after).await
+            .ok_or(Error::NotFound)
     }
-    fn active(&self) -> SdkResult<i64> {
+    pub fn status(&self, request: &str) -> SdkResult<Activity> {
+        let id = self.input_id(request)?;
         let c = self.client.db.lock().map_err(|_| ERR)?;
-        c.query_row("SELECT r.id FROM runs r JOIN message_results p ON p.run=r.id WHERE r.sid=? AND p.state='pending'",[self.id],|r|r.get(0)).optional().map_err(|_|ERR)?.ok_or(Error::Conflict)
+        live::activity(&c, Some(id), 1)?
+            .pop()
+            .ok_or(Error::NotFound)
     }
-    pub async fn interrupt(&self) -> SdkResult<()> {
-        self.client.cancel(self.active()?).await
+    pub async fn interrupt(&self, request: &str) -> SdkResult<()> {
+        self.client.cancel(self.input_id(request)?).await
     }
-    pub async fn pause(&self) -> SdkResult<()> {
-        self.client.pause(self.active()?).await
+    pub async fn pause(&self, request: &str) -> SdkResult<()> {
+        self.client.pause(self.input_id(request)?).await
     }
-    pub async fn resume(&self) -> SdkResult<()> {
-        self.client.resume(self.active()?).await
+    pub async fn resume(&self, request: &str) -> SdkResult<()> {
+        self.client.resume(self.input_id(request)?).await
+    }
+    pub fn environment(&self) -> EnvironmentHandle {
+        EnvironmentHandle(self.clone())
     }
     pub async fn close(&self) -> SdkResult<()> {
         self.client.archive(self.id).await
@@ -165,18 +209,19 @@ pub struct CommandOutput {
     pub stdout: String,
 }
 
-impl Session {
-    /// Execute a command in the existing idle ADX environment without messaging the agent.
+pub struct EnvironmentHandle(Session);
+impl EnvironmentHandle {
+    /// Caller must serialize manual commands with message submission.
     pub async fn exec(&self, command: String) -> SdkResult<CommandOutput> {
         if command.trim().is_empty() || command.contains('\0') || command.len() > 2048 {
             return Err(Error::Invalid);
         }
         let key = {
-            let db = self.client.db.lock().map_err(|_| ERR)?;
-            live::idle(&db, self.id)?;
-            env_key(&db, self.id)?
+            let db = self.0.client.db.lock().map_err(|_| ERR)?;
+            live::idle(&db, self.0.id)?;
+            env_key(&db, self.0.id)?
         };
-        let root = self.client.db.runtime.bindings.clone();
+        let root = self.0.client.db.runtime.bindings.clone();
         tokio::task::spawn_blocking(move || {
             lease::exec(&root, &key, command).map_err(|_| Error::Harness)
         })

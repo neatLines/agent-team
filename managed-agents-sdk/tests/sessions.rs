@@ -45,7 +45,7 @@ async fn persistent_session_without_team_or_model() {
         client.profile("writer").await.unwrap().adapter.as_deref(),
         Some("codex")
     );
-    assert!(session.events().await.unwrap().is_empty());
+    assert_eq!(session.events().await.unwrap().len(), 2);
     session.close().await.unwrap();
     drop(session);
     drop(client);

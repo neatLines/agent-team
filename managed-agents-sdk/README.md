@@ -1,6 +1,6 @@
 # Managed Agents SDK
 
-将原生 Coding Agent 嵌入 Rust 应用。SDK 管理可恢复的会话，通过 ADX Core 申请环境，由 Execd 启动 Pi、Codex、DSH 或 MiniMax Code。模型请求由沙箱中的原生 CLI 直接发送。使用 SDK 无需启动 Team、Web 服务或模型转发进程。
+将原生 Coding Agent 嵌入 Rust 应用。SDK 管理可恢复的会话，通过 ADX Core 申请环境，由 Execd 启动 Codex、DSH 或 MiniMax Code。模型请求由沙箱中的原生 CLI 直接发送。使用 SDK 无需启动 Team、Web 服务或模型转发进程。
 
 ## 会话设计
 
@@ -9,50 +9,63 @@
 | 对象 | 需要保留什么 | 何时变化 |
 | --- | --- | --- |
 | Agent 与 Profile | 可复用的身份、执行器和模型选择 | 应用调整执行配置时 |
-| SDK Session | 业务键、消息结果、工作区配置和成功检查点 | 每次成功回复后更新检查点 |
-| 原生会话 | CLI 自己的历史文件和原生会话 ID | 由原生 CLI 维护，恢复依赖执行器和文件 |
+| SDK Session | 业务键、Profile 快照、工作区配置、输入回执和可回查事件 | 提交、控制、恢复及结束时记录 |
+| 原生会话 | CLI 的原生 ID、独立 HOME、确认标记 | 首次执行和显式重置时建立，续接依赖原生执行器 |
 | ADX 环境 | 环境绑定、镜像和挂载 | 可空闲暂停，失效或挂载变化时重新申请 |
-| CLI 进程 | 当前消息的执行状态 | 每条消息启动一次，回复后退出 |
+| CLI 进程 | 当前消息的执行状态 | 每条主消息启动一次，回复后退出 |
+
+**SDK 维护应用能观察到的事件，CLI 维护模型上下文。** 模型压缩上下文不影响对已记录事件的查询。SDK 无法依靠展示文本重建 CLI 私有历史，也不自动重发结果未知的操作。服务进程退出后，需要应用重新打开会话库。
+
+### MCP 配置
+
+应用可在 `SessionConfig.mcp_servers` 传入 `Vec<McpServer>`，每项包含名称、HTTP URL 和请求头。SDK 将它们转换为 ACP 的 HTTP 服务声明，在新建、恢复或加载会话时传给原生执行器。配置会随会话保存，建议使用短期授权。启用出站代理时，MCP URL 中的私网 IPv4 地址加入执行器的 NO_PROXY。具体工具和消息调度由应用提供。
 
 ### 恢复时如何判断能否续接
 
-以应用在两次成功回复之间重启为例。
+1. 调用方用稳定业务键取得 Session。创建时保存 Agent 的 Profile。修改 Agent 默认值只影响新会话。已有会话通过 `session.refresh_profile().await` 在空闲时采用最新设置。停用检查始终使用 Agent 当前状态。
+2. SDK 将原生目录挂载到 `/agent-state`。每个 Session 的当前上下文独享 `/agent-state/home`。在发送 prompt 前，SDK 将原生 ID 和未确认状态写入数据库。正常结束或原生确认取消后，更新宿主机标记与数据库检查点。
+3. 下一条消息校验执行器、目录与标记，按协议能力调用 `session/resume` 或 `session/load`。确认原生身份后记录 `context_resumed`。回放的 ACP 历史不重复入账。
+4. 原生状态未经确认、文件缺失或需要更换执行器时，返回 `Error::RecoveryRequired`。先核对外部操作、恢复目录或重新尝试续接。决定放弃原上下文后可在空闲时调用 `session.reset_context()?`，必要时再刷新 Profile。下一条新消息会使用新的原生目录。旧事件、已经产生的文件和旧 HOME 保留。
+5. `environment_ready` 事件的 `workspace` 字段区分首次挂载、同一挂载、挂载变化、临时目录复用或新建。它描述挂载配置，不证明文件内容未被改变。
 
-1. 应用重新打开数据库，用相同的 Agent 和业务键取回 SDK Session。SDK 先核对消息请求 ID，已成功且输入一致的请求可以直接返回保存的结果。
-2. 对于新消息，SDK 检查环境绑定。即使需要新建环境，也可以重新挂载原有的持久目录。
-3. SDK 核对执行器和原生目录中的提交标记。匹配时才把上次保存的原生会话 ID 交给 CLI。执行器变更或标记缺失时，SDK 保留业务会话并建立新的原生上下文。
-4. 只有执行成功才更新检查点。若服务在执行期间中断，尚未确认的操作可能已经写入文件或调用外部服务。SDK 将结果标记为 `unknown`，由应用核对后决定下一步。
-
-**恢复会话和恢复进程是两件事。** SQLite 记录可以帮助应用找回已完成的回复，无法单独重建 CLI 的全部上下文，也不能让已终止的进程从中断点继续。执行器负责历史压缩与工具决策，应用负责长期记忆的筛选和授权。实现见[环境复用条件](src/sessions/lease.rs)和[检查点校验](src/sessions/runtime.rs)。
+会话库、环境绑定目录、原生状态根目录和应用工作区需分别保留。详见[原生状态](src/sessions/native.rs)和[环境复用条件](src/sessions/lease.rs)。
 
 ## 选择入口
 
 | 场景 | API | 示例 |
 | --- | --- | --- |
 | 多轮对话、进程重启后续接、查询历史、控制执行 | 异步 `managed_agents_sdk::sessions::Client` | [两轮会话](examples/session.rs) |
-| 应用自行管理 ADX 环境、CLI 会话 ID 和输入 | 阻塞式 `managed_agents_sdk::Adx` | [单次调用](examples/pi.rs) |
+| 应用自行管理 ADX 环境、CLI 会话 ID 和输入 | 阻塞式 `managed_agents_sdk::Adx` | [ACP 客户端](src/acp.rs) |
 
 常规应用从会话 API 开始。底层 `Adx` 使用阻塞 HTTP 客户端，在 Tokio 中应将其创建、调用与释放放进阻塞工作线程。
 
 ## 运行第一个会话
 
-在 Linux 上准备 Rust 1.95、可访问的 ADX Core、ADX 可拉取的 Pi 镜像和[原生配置目录](../docs/native.md)。目录应位于 ADX 允许挂载的宿主路径。下面命令在仓库根目录执行。
+在 Linux 上准备 Rust 1.95、可访问的 ADX Core、ADX 可拉取的 Codex ACP 镜像和[原生配置目录](../docs/native.md)。目录应位于 ADX 允许挂载的宿主路径。下面命令在仓库根目录执行。
 
 ```bash
 # 仅验证 SDK，不访问模型
 cargo test --locked -p managed-agents-sdk --all-targets
 
-# 运行真实推理。请先在当前终端设置 ADX_TOKEN、PI_IMAGE、PI_CONFIG_PATH
+# 真实推理使用已设置的 ADX_TOKEN、ACP_IMAGE、ACP_CONFIG_PATH 和可挂载的 SDK_STATE_ROOT
 export ADX_SERVER_ADDRESS=127.0.0.1:18444
 export ADX_TLS=0
-export SESSION_STATE_DIR="$(mktemp -d)"
-: "${ADX_TOKEN:?}" "${PI_IMAGE:?}" "${PI_CONFIG_PATH:?}"
+: "${ADX_TOKEN:?}" "${ACP_IMAGE:?}" "${ACP_CONFIG_PATH:?}" "${SDK_STATE_ROOT:?}"
+export SESSION_STATE_DIR="$(mktemp -d "$SDK_STATE_ROOT/session.XXXXXXXX")"
 cargo run --locked -p managed-agents-sdk --example session
 ```
 
-`PI_IMAGE` 是镜像完整地址，`PI_CONFIG_PATH` 是宿主机绝对路径。回环 HTTP 才使用 `ADX_TLS=0`。如已加载 Team 的部署变量，可以用 `export PI_IMAGE="$TEAM_PI_IMAGE" PI_CONFIG_PATH="${TEAM_HOME:-/srv/agent-team}/resources/$TEAM_PI_CONFIG"` 映射示例需要的值。
+示例默认使用 Codex。可设置 `ACP_ADAPTER=dsh` 或 `mcode` 并把对应镜像填入 `ACP_IMAGE`。`ACP_CONFIG_PATH` 是原生配置的宿主机目录，`ACP_MODEL` 可选。回环 HTTP 才使用 `ADX_TLS=0`。
 
-示例注册一个 Agent，创建新的 Session，发送两次消息，然后归档并尝试释放环境。预期先看到 `READY`，再看到 `maple-72`。模型可能改变回复格式。示例保留 SQLite 数据库供检查，每次启动都使用新的会话请求 ID。
+`SDK_STATE_ROOT` 和 `ACP_CONFIG_PATH` 必须在 ADX 允许的挂载范围内。示例显式选择 `TrustedSandbox`，仅用于可信的隔离测试环境。示例注册一个 Agent，创建新的 Session，发送两次消息，然后归档并尝试释放环境。预期先看到 `READY`，再看到 `maple-72`。模型可能改变回复格式。示例保留 SQLite 数据库供检查，每次启动都使用新的会话请求 ID。
+
+### 验证中断恢复
+
+使用上面的环境变量可单独运行真实模型回归。测试使用 `TrustedSandbox`，要求执行器运行一次 `sleep 20`。收到工具事件后请求停止，检查 ACP 取消确认，释放测试环境，再验证新环境的原生续接与随机标记。成功时清理测试目录，失败时保留现场。默认测试跳过这一项。
+
+```bash
+cargo test --locked -p managed-agents-sdk --test native_recovery -- --ignored --nocapture
+```
 
 ## 接入已有应用
 
@@ -83,13 +96,43 @@ async fn ask(client: &Client, config: &SessionConfig) -> managed_agents_sdk::Res
 
 | 对象 | 含义与使用约定 |
 | --- | --- |
-| `Agent` / `Profile` | 可复用身份与执行配置。用 `client.configure` 设置 adapter、model、instructions、disabled 和 timeout_seconds。默认执行器为 pi，空模型 ID 沿用原生配置 |
+| `Agent` / `Profile` | 可复用身份与执行配置。用 `client.configure` 设置 adapter、model、reasoning_effort、instructions、disabled 和 timeout_seconds。默认执行器为 codex，空模型 ID 沿用原生配置。空 reasoning_effort 保留原生会话设置。显式档位可从 sessions::reasoning_efforts 查询，SDK 在模型选择后通过 ACP 设置并核对回执 |
 | `SessionInput.request_id` | 会话库内唯一的业务键。同一 Agent 重用此键会取回同一会话，换成另一 Agent 会冲突 |
 | `Session.id` | SDK 分配的持久化编号，可通过 `client.get_session(id)` 重新打开 |
 | `SessionConfig` | 会话指令与工作区。由应用提供已授权的 `WorkspaceSpec { cwd, mounts }`。更新配置要求会话空闲 |
-| `Message.request_id` | 同一会话内的一次消息标识。新问题使用新 ID。已成功的相同请求可以重放，修改消息或上下文后重用 ID 会冲突 |
-| `Message.memory` / `messages` | 调用方选取的参考资料和外部消息。SDK 按外部消息 ID 做有限去重，检查点最多保留最近 2048 个 ID |
-| `Event` / `Activity` | 成功回复及执行快照。`send_stream` 返回活动快照通道，文本在 CLI 完成后返回，工具和用量取决于 CLI 上报 |
+| `Message.request_id` | 同一会话内的一次输入标识。相同 ID 和相同正文、会话指令、挂载、MCP 名称及地址复用原请求。MCP 请求头轮换不影响匹配。已结束的成功请求返回保存的结果 |
+| `Message.text` | 应用组织的本次输入。初次建立原生上下文或指令变化时，SDK 将 Profile 和 Session 指令作为前缀。业务提示、记忆和消息筛选交给应用 |
+| `MessageResult` | 成功回复，包含原输入 ID、正文、模型和答案 |
+| `Activity` | 单条输入的最新状态、可见文本、工具及用量快照。用 `session.status(request_id)` 定点查询或 `client.activity(limit).await` 查询最近记录 |
+| `Event` | 带游标的持久记录，包含会话、可选输入 ID、时间、类型和内容。见[事件定义](src/sessions/events.rs) |
+
+### 观察一条输入
+
+```rust
+use managed_agents_sdk::sessions::{EventKind, Message, Session};
+
+async fn observe(s: &Session, cursor: Option<i64>) -> managed_agents_sdk::Result<()> {
+    let mut feed = s.subscribe(cursor)?;
+    let receipt = s.submit(&Message::new("check-1", "列出问题")).await?;
+    if matches!(s.status(&receipt.request_id)?.status.as_str(),
+        "done" | "failed" | "unknown" | "cancelled" | "timed_out") {
+        return Ok(());
+    }
+    while let Some(item) = feed.recv().await {
+        let event = item?;
+        // 应用处理完事件后可持久化 event.id，作为下次订阅的游标。
+        if event.request_id.as_deref() == Some(receipt.request_id.as_str())
+            && matches!(event.kind, EventKind::Completed | EventKind::Cancelled
+                | EventKind::Failed | EventKind::TimedOut | EventKind::Unknown)
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+```
+
+`submit` 返回 SDK 已接收的回执，`prompt_sent` 表示已写入执行器输入流。查询旧输入优先使用 `status`，若游标已越过其终态，订阅不会重复发送。`events_after(Some(cursor)).await` 每页最多 100 条。`subscribe` 按相同游标补读后继续跟随，关闭会话后结束。实时片段通过 `send_stream` 查看。事件只记录 ACP 可见的阶段性输出、工具种类、控制和处理结果。
 
 ## 运行配置与恢复
 
@@ -97,21 +140,25 @@ async fn ask(client: &Client, config: &SessionConfig) -> managed_agents_sdk::Res
 
 | 字段 | 约定 |
 | --- | --- |
-| `capacity` | `Capacity::new(cpu_millis, memory_mib)` 指定每个环境的资源请求，两个值均须为正。SDK 默认 1000 毫核、1024 MiB，应用可覆盖。资源变化时下次执行重新申请环境 |
-| `images` | 执行器 ID 到镜像地址的映射，支持 `pi`、`codex`、`dsh`、`mcode` |
+| `capacity` | `Capacity::new(cpu_millis, memory_mib)` 指定每个环境的资源请求，两个值均须为正。可追加 `.with_limits(cpu_millis, memory_mib)` 设置不低于请求的执行上限（ADX 字段 `cpu_limit`、`mem_limit`）。SDK 默认 1000 毫核、1024 MiB，应用可覆盖。资源变化时下次执行重新申请环境 |
+| `images` | 执行器 ID 到镜像地址的映射，支持 `codex`、`dsh`、`mcode` |
 | `bindings` | 环境绑定目录，默认 `.agent-env`。每个会话库使用专属目录，重启后沿用 |
+| `native_root` | SDK 管理的持久状态根，默认 `bindings/native`。应用和 ADX 必须通过相同绝对路径访问它。与业务工作区分开，挂载目标 `/agent-state` 保留给 SDK |
+| `permission` | `Decline` 默认拒绝 ACP 许可请求。`AllowOnce` 仅允许单次许可。`TrustedSandbox` 还会为 Codex 和 DSH 开启完全访问模式。原生 CLI 自身已有权限仍会生效 |
 | `idle_seconds` / `pause_ttl_seconds` | 创建 ADX 环境时使用的空闲阈值和暂停保留时间，默认 180 秒、86400 秒 |
-| `timeout_seconds` | 可选的应用执行时限，与 Profile 时限取较小值。Profile 默认 600 秒 |
+| `timeout_seconds` | 应用可选的执行时限（正整数秒）。Profile 也可设置 1 至 86400 秒。仅设置一项时使用该值，两项都设置时取较短值，均为 `None` 时不限时 |
 | `proxy` | 可选的沙箱 HTTP 代理地址，传给支持代理环境变量的程序 |
 
-每条消息启动一次 CLI。SDK 保存成功回复和检查点，下一轮验证原生会话标识与提交标记后续接。原生上下文压缩由 CLI 负责。若需要在环境回收后继续工作，请挂载可写的 `/personal` 持久目录，否则 CLI 的 HOME 位于环境内的 `/tmp`。仅保存 SQLite 不能恢复被删除的原生会话文件。
+每次独立推理启动一次 CLI，运行中追加的指令复用当前进程。中断、暂停和恢复使用原消息的 `request_id`。过期操作返回冲突或找不到请求。宿主重启后，之前无法确认的输入标为 `unknown`。应用需要核对外部副作用。
 
-每个会话同一时间处理一条消息。`pause`、`resume`、`interrupt` 操作当前执行，`close` 归档会话并尝试释放环境。服务重启后，未确认的执行标为 `unknown`，应用需要先核对外部操作结果。更多接口见[运行控制与分页](../docs/jobs.md)。
+低层接口 `Cli.timeout` 使用 `Option<u64>`。传入 `None` 时，SDK 省略 ADX `process.start` 的 `timeout` 字段。各次 HTTP 请求仍有独立的网络超时。
+
+每个会话同一时间运行一个推理请求。`send_interactive` 可接收阶段性文字，并在执行器支持时向当前请求追加指令。排队和唤醒由应用处理。`pause(request_id)`、`resume(request_id)`、`interrupt(request_id)` 操作指定的在途输入，`close` 归档会话并尝试释放环境。更多接口见[运行控制与分页](../docs/jobs.md)。
 
 ## 职责边界
 
-应用选择 Agent 身份、工作目录、资源权限、协作对象和需要检索的长期记忆。SDK 接收处理后的指令、消息和挂载列表。ADX 提供执行环境。原生 CLI 直接访问授权文件和模型服务。
+应用选择 Agent 身份、工作目录、资源权限、协作对象和记忆文件的可见范围。SDK 接收处理后的指令、消息和挂载列表。ADX 提供执行环境。原生 CLI 直接访问授权文件和模型服务。
 
-挂载到 `/harness-config` 的认证文件和 `/run/secrets` 下的凭据可被沙箱进程读取。传给 `session.exec` 的命令以沙箱身份运行，调用方负责授权，并与会话消息串行调度。
+挂载到 `/harness-config` 的认证文件和 `/run/secrets` 下的凭据可被沙箱进程读取。传给 `session.environment().exec` 的命令以沙箱身份运行，调用方负责授权，并与会话消息串行调度。
 
-源码入口包括[会话 API](src/sessions/session.rs)、[检查点与执行](src/sessions/runtime.rs)、[环境绑定](src/sessions/lease.rs)、[原生 CLI 适配](src/cli.rs)。应用侧的实际调用见 [Team](../team/src/board.rs)。
+源码入口包括[会话 API](src/sessions/session.rs)、[检查点与执行](src/sessions/runtime.rs)、[环境绑定](src/sessions/lease.rs)、[ACP 适配](src/acp.rs)。应用侧的实际调用见 [Team](../team/src/board.rs)。

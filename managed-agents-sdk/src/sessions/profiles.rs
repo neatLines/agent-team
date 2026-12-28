@@ -16,6 +16,22 @@ pub(crate) fn get_profile(c: &Connection, id: &str) -> Result<Profile, Error> {
         .unwrap_or_default())
 }
 
+/// Reasoning levels supported by the bundled ACP adapters.
+pub fn reasoning_efforts(adapter: &str) -> &'static [&'static str] {
+    match adapter {
+        "codex" => &[
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ],
+        _ => &[],
+    }
+}
+
 impl Client {
     pub async fn profile(&self, id: &str) -> SdkResult<Profile> {
         let conn = self.db.lock().map_err(|_| ERR)?;
@@ -24,10 +40,13 @@ impl Client {
     pub async fn configure(&self, id: &str, p: &Profile) -> SdkResult<()> {
         if p.instructions.len() > 16000
             || !valid_model(&p.model)
-            || p.timeout_seconds.is_some_and(|s| !(1..=1800).contains(&s))
+            || (!p.reasoning_effort.is_empty()
+                && !reasoning_efforts(p.adapter.as_deref().unwrap_or("codex"))
+                    .contains(&p.reasoning_effort.as_str()))
+            || p.timeout_seconds.is_some_and(|s| !(1..=86400).contains(&s))
             || p.adapter
                 .as_deref()
-                .is_some_and(|s| !matches!(s, "pi" | "dsh" | "codex" | "mcode"))
+                .is_some_and(|s| !matches!(s, "dsh" | "codex" | "mcode"))
         {
             return Err(BAD);
         }
@@ -48,5 +67,8 @@ pub struct Profile {
     pub disabled: bool,
     pub adapter: Option<String>,
     pub model: String,
+    /// Empty leaves the native session setting unchanged.
+    pub reasoning_effort: String,
+    /// Optional execution limit in seconds (1..=86400).
     pub timeout_seconds: Option<u64>,
 }

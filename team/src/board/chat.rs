@@ -1,5 +1,6 @@
 pub(super) mod automation;
-mod meeting;
+pub(super) mod dispatch;
+pub(super) mod timeline;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -16,11 +17,11 @@ pub(super) struct Employee {
     #[serde(default)]
     model: String,
     #[serde(default)]
+    reasoning_effort: String,
+    #[serde(default)]
     config_dir: Option<i64>,
     name: String,
     title: String,
-    #[serde(default)]
-    note: String,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Space {
@@ -42,12 +43,12 @@ struct Room {
     dm: bool,
 }
 fn default_harness() -> String {
-    "pi".into()
+    "codex".into()
 }
 fn harnesses() -> Vec<&'static str> {
     crate::ADAPTERS
         .into_iter()
-        .filter(|id| *id == "pi" || crate::image(id).is_some())
+        .filter(|id| crate::image(id).is_some() || cfg!(test))
         .collect()
 }
 pub(super) fn definition(
@@ -58,6 +59,7 @@ pub(super) fn definition(
     Ok(managed_agents_sdk::sessions::Profile {
         adapter: Some(e.harness),
         model: e.model,
+        reasoning_effort: e.reasoning_effort,
         disabled: e.disabled,
 
         ..Default::default()
@@ -100,10 +102,10 @@ pub(super) fn init(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS staff(id TEXT PRIMARY KEY,name TEXT UNIQUE COLLATE NOCASE,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS rooms(id INTEGER PRIMARY KEY,uid TEXT UNIQUE DEFAULT(hex(randomblob(16))),dm INTEGER NOT NULL,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS turns(id INTEGER PRIMARY KEY,room INTEGER REFERENCES rooms(id),target TEXT REFERENCES staff(id),message TEXT NOT NULL,reply TEXT,session INTEGER,failed INTEGER DEFAULT 0,stamp INTEGER DEFAULT(unixepoch()));
- CREATE TABLE IF NOT EXISTS code_updates(turn INTEGER PRIMARY KEY);
- CREATE TABLE IF NOT EXISTS delegates(turn INTEGER,task INTEGER PRIMARY KEY);
  CREATE INDEX IF NOT EXISTS room_idx ON turns(room,id);
- UPDATE turns SET failed=1 WHERE reply IS NULL;").map_err(|_|ERR)?;
+ ").map_err(|_|ERR)?;
+    dispatch::init(db)?;
+    timeline::init(db).map_err(|_| ERR)?;
     automation::init(db).map_err(|_| ERR)
 }
 
@@ -126,10 +128,10 @@ fn init_fixture(db: &Connection) -> Result<()> {
                     disabled: false,
                     harness: default_harness(),
                     model: String::new(),
-                    config_dir: resources::default_config(&tx, "pi")?,
+                    reasoning_effort: String::new(),
+                    config_dir: resources::default_config(&tx, "codex")?,
                     name: name.into(),
                     title: title.into(),
-                    note: String::new(),
                 },
             )?;
         }
@@ -171,112 +173,58 @@ fn recipient(db: &Connection, r: &Space, text: &str) -> Result<String> {
     }
     Ok(r.lead.clone())
 }
-pub(super) fn history(db: &Connection, id: i64) -> Result<String> {
-    let mut st=db.prepare("SELECT t.message,s.name,t.reply FROM turns t JOIN staff s ON t.target=s.id WHERE room=? AND reply IS NOT NULL ORDER BY t.id DESC LIMIT 12").map_err(|_|ERR)?;
-    let rows = st
-        .query_map([id], |row| {
-            Ok(format!(
-                "用户：{}
-{}：{}",
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?
-            ))
-        })
-        .map_err(|_| ERR)?;
-    let mut lines = rows
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|_| ERR)?;
-    lines.reverse();
-    Ok(lines
-        .join("\n")
-        .chars()
-        .rev()
-        .take(16000)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect())
-}
-pub(super) fn profile(db: &Connection, space: Option<i64>, id: &str) -> Result<Conversation> {
-    let mut memory = Vec::new();
+pub(super) fn profile(db: &Connection, room_id: i64, id: &str) -> Result<Conversation> {
     let e = employee(db, id)?;
     if e.disabled {
         return Err(CONFLICT);
     }
     let mut group = None;
-    let mut scope = None;
     let mut p = format!("你是 {}（{}）。", e.name, e.title);
-    if let Some(room_id) = space {
-        let r = room(db, room_id)?;
-        if r.space.archived {
-            return Err(CONFLICT);
-        }
-        scope = Some((r.space.resources, r.space.workspace));
-        let role = r.space.roles.get(id).ok_or(BAD)?;
-        if r.dm {
-            memory.push(e.note);
-        } else {
-            group = Some(room_id);
-            let lead = employee(db, &r.space.lead)?;
-            let mut roster = Vec::new();
-            for (key, assignment) in &r.space.roles {
-                if key == id {
-                    continue;
-                }
-                let member = employee(db, key)?;
-                let job = if assignment.trim().is_empty() {
-                    &member.title
-                } else {
-                    assignment
-                };
-                roster.push(format!("{}（{job}）", member.name));
-            }
-            p.push_str(&format!("\n群：{}，负责人：{}。", r.space.name, lead.name));
-            if !role.trim().is_empty() && role != &e.title {
-                p.push_str(&format!("你的项目角色：{role}。"));
-            }
-            if !roster.is_empty() {
-                p.push_str(&format!("同事：{}。", roster.join("、")));
-            }
-        }
-        memory.retain(|value| !value.is_empty());
+    let r = room(db, room_id)?;
+    if r.space.archived {
+        return Err(CONFLICT);
     }
+    let role = r.space.roles.get(id).ok_or(BAD)?;
+    if !r.dm {
+        group = Some(room_id);
+        let lead = employee(db, &r.space.lead)?;
+        let mut roster = Vec::new();
+        for (key, assignment) in &r.space.roles {
+            if key == id {
+                continue;
+            }
+            let member = employee(db, key)?;
+            let job = if assignment.trim().is_empty() {
+                &member.title
+            } else {
+                assignment
+            };
+            roster.push(format!("{}（{job}）", member.name));
+        }
+        p.push_str(&format!("\n群：{}，负责人：{}。", r.space.name, lead.name));
+        if !role.trim().is_empty() && role != &e.title {
+            p.push_str(&format!("你的项目角色：{role}。"));
+        }
+        if !roster.is_empty() {
+            p.push_str(&format!("同事：{}。", roster.join("、")));
+        }
+    }
+
     let mut ctx = Conversation {
         settings: SessionConfig {
             instructions: p,
             ..Default::default()
         },
-        memory,
-        ..Default::default()
     };
+    if !r.dm && r.space.lead == id && r.space.roles.len() > 1 {
+        ctx.settings.instructions.push('\n');
+        ctx.settings.instructions.push_str(dispatch::LEAD);
+    }
     bindings::defaults(&mut ctx, id, group)?;
     bindings::config(db, &mut ctx, e.config_dir, &e.harness)?;
     bindings::merge(db, &mut ctx, &e.resources, None)?;
-    if let Some((grants, primary)) = scope {
-        bindings::merge(db, &mut ctx, &grants, primary)?;
-    }
+    bindings::merge(db, &mut ctx, &r.space.resources, r.space.workspace)?;
     Ok(ctx)
-}
-fn delta(db: &Connection, id: i64, target: &str) -> Result<Vec<ExternalMessage>> {
-    let mut st=db.prepare("SELECT t.id,t.message,s.name,t.reply FROM turns t JOIN staff s ON s.id=t.target
-      WHERE t.room=?1 AND t.reply IS NOT NULL AND t.failed=0 AND t.id>coalesce((SELECT max(id) FROM turns WHERE room=?1 AND target=?2 AND reply IS NOT NULL AND failed=0 AND id NOT IN (SELECT turn FROM code_updates)),0) ORDER BY t.id").map_err(|_|ERR)?;
-    let mut rows = st.query(params![id, target]).map_err(|_| ERR)?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(|_| ERR)? {
-        let seq: i64 = row.get(0).map_err(|_| ERR)?;
-        out.push(ExternalMessage {
-            id: format!("{id}/{seq}/input"),
-            author: "用户".into(),
-            content: row.get(1).map_err(|_| ERR)?,
-        });
-        out.push(ExternalMessage {
-            id: format!("{id}/{seq}/answer"),
-            author: row.get(2).map_err(|_| ERR)?,
-            content: row.get(3).map_err(|_| ERR)?,
-        });
-    }
-    Ok(out)
 }
 fn pending(db: &Connection, id: i64) -> Result<bool> {
     db.query_row(
@@ -308,13 +256,15 @@ pub(super) async fn add_employee(
 fn validate(e: &Employee) -> Result<()> {
     if !harnesses().contains(&e.harness.as_str())
         || !managed_agents_sdk::sessions::valid_model(&e.model)
+        || (!e.reasoning_effort.is_empty()
+            && !managed_agents_sdk::sessions::reasoning_efforts(&e.harness)
+                .contains(&e.reasoning_effort.as_str()))
         || e.name.is_empty()
         || e.name.contains('@')
         || e.name.chars().any(char::is_whitespace)
         || e.name.chars().count() > 24
         || e.title.trim().is_empty()
         || e.title.chars().count() > 100
-        || e.note.chars().count() > 2000
     {
         return Err(BAD);
     }
@@ -388,24 +338,51 @@ pub(super) async fn group(
     tx.commit().map_err(|_| ERR)?;
     Ok(Json(group))
 }
-pub(super) async fn guide(
-    State(app): State<App>,
-    Path((kind, id)): Path<(String, String)>,
-) -> Result<Json<String>> {
-    let db = app.db.lock().map_err(|_| ERR)?;
-    match kind.as_str() {
+fn owner(db: &Connection, kind: &str, id: &str) -> Result<()> {
+    match kind {
         "employees" => {
-            employee(&db, &id)?;
+            employee(db, id)?;
         }
         "groups" => {
             let n: i64 = id.parse().map_err(|_| BAD)?;
-            if n.to_string() != id || room(&db, n)?.dm {
+            if n.to_string() != id || room(db, n)?.dm {
                 return Err(BAD);
             }
         }
         _ => return Err(BAD),
     }
+    Ok(())
+}
+pub(super) async fn guide(
+    State(app): State<App>,
+    Path((kind, id)): Path<(String, String)>,
+) -> Result<Json<String>> {
+    let db = app.db.lock().map_err(|_| ERR)?;
+    owner(&db, &kind, &id)?;
     guides::read(&kind, &id).map(Json)
+}
+pub(super) async fn memory(
+    State(app): State<App>,
+    Path((kind, id)): Path<(String, String)>,
+) -> Result<Json<String>> {
+    let db = app.db.lock().map_err(|_| ERR)?;
+    owner(&db, &kind, &id)?;
+    guides::memory(&kind, &id).map(Json)
+}
+#[derive(Deserialize)]
+pub(super) struct MemoryEdit {
+    previous: String,
+    text: String,
+}
+pub(super) async fn save_memory(
+    State(app): State<App>,
+    Path((kind, id)): Path<(String, String)>,
+    Json(edit): Json<MemoryEdit>,
+) -> Result<StatusCode> {
+    let db = app.db.lock().map_err(|_| ERR)?;
+    owner(&db, &kind, &id)?;
+    guides::save_memory(&kind, &id, &edit.previous, &edit.text)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 pub(super) fn snapshot(db: &Connection) -> Result<Value> {
     let mut staff = BTreeMap::new();
@@ -420,7 +397,13 @@ pub(super) fn snapshot(db: &Connection) -> Result<Value> {
         staff.insert(id, serde_json::from_str::<Employee>(&s).map_err(|_| ERR)?);
     }
     let mut rooms = vec![];
-    let mut st=db.prepare("SELECT r.id,r.dm,r.body,t.id,t.message,t.reply,t.target,t.failed,t.stamp,EXISTS(SELECT 1 FROM turns p WHERE p.room=r.id AND p.reply IS NULL AND p.failed=0) FROM rooms r LEFT JOIN turns t ON t.id=(SELECT max(id) FROM turns WHERE room=r.id) ORDER BY t.id DESC,r.id").map_err(|_|ERR)?;
+    let mut st=db.prepare("SELECT r.id,r.dm,r.body,e.seq,t.message,
+        CASE WHEN e.answer THEN coalesce(t.reply,'回复未完成') END,
+        CASE WHEN e.answer THEN t.target ELSE coalesce(d.sender,t.target) END,t.failed,e.stamp,
+        EXISTS(SELECT 1 FROM turns p WHERE p.room=r.id AND p.reply IS NULL AND p.failed=0)
+        FROM rooms r LEFT JOIN chat_events e ON e.seq=(SELECT max(seq) FROM chat_events WHERE room=r.id)
+        LEFT JOIN turns t ON t.id=e.turn LEFT JOIN dispatch d ON d.turn=t.id
+        ORDER BY e.seq DESC,r.id").map_err(|_|ERR)?;
     let mut rows = st.query([]).map_err(|_| ERR)?;
     while let Some(row) = rows.next().map_err(|_| ERR)? {
         let mut item: Value =
@@ -433,6 +416,7 @@ pub(super) fn snapshot(db: &Connection) -> Result<Value> {
             item["last"] = json!(last);
             item["preview"] = json!(
                 reply
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(row.get::<_, String>(4).map_err(|_| ERR)?)
                     .chars()
                     .take(65)
@@ -443,13 +427,21 @@ pub(super) fn snapshot(db: &Connection) -> Result<Value> {
         }
         rooms.push(item);
     }
+    let adapters = harnesses();
     let mut configs = BTreeMap::new();
-    for h in harnesses() {
+    let mut efforts = BTreeMap::new();
+    for &h in &adapters {
         configs.insert(h, resources::default_config(db, h)?);
+        efforts.insert(h, managed_agents_sdk::sessions::reasoning_efforts(h));
     }
-    Ok(
-        json!({"defaults":configs,"guides":{"employees":guides::PERSONAL,"groups":guides::GROUP},"harnesses":harnesses(),"staff":staff,"rooms":rooms}),
-    )
+    Ok(json!({
+        "reasoning_efforts": efforts,
+        "defaults": configs,
+        "guides": {"employees":guides::PERSONAL,"groups":guides::GROUP},
+        "harnesses": adapters,
+        "staff": staff,
+        "rooms": rooms
+    }))
 }
 pub(super) async fn messages(
     State(app): State<App>,
@@ -457,8 +449,20 @@ pub(super) async fn messages(
     axum::extract::Query(q): axum::extract::Query<BTreeMap<String, i64>>,
 ) -> Result<Json<Vec<Value>>> {
     let db = app.db.lock().map_err(|_| ERR)?;
-    let mut st=db.prepare("SELECT id,target,message,reply,failed,stamp,session FROM turns WHERE room=? AND id<? ORDER BY id DESC LIMIT 50").map_err(|_|ERR)?;
-    let rows=st.query_map(params![id,q.get("before").copied().unwrap_or(i64::MAX)],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"target":r.get::<_,String>(1)?,"message":r.get::<_,String>(2)?,"reply":r.get::<_,Option<String>>(3)?,"failed":r.get::<_,bool>(4)?,"stamp":r.get::<_,i64>(5)?,"session":r.get::<_,Option<i64>>(6)?}))).map_err(|_|ERR)?;
+    let mut st=db.prepare("SELECT t.id,t.target,CASE WHEN NOT e.answer THEN t.message END,
+        CASE WHEN e.answer THEN t.reply END,t.failed,e.stamp,t.session,d.sender,d.state,d.parent,
+        CASE WHEN e.answer OR d.state='running' THEN
+        (SELECT json_group_array(json_object('body',body,'stamp',stamp)) FROM reports WHERE turn=t.id)
+        ELSE '[]' END,e.seq,e.answer,resp.request,resp.automatic
+        FROM chat_events e JOIN turns t ON t.id=e.turn LEFT JOIN dispatch d ON d.turn=t.id
+        LEFT JOIN responses resp ON resp.delivery=t.id WHERE e.room=? AND e.seq<? ORDER BY e.seq DESC LIMIT 50").map_err(|_|ERR)?;
+    let rows=st.query_map(params![id,q.get("before").copied().unwrap_or(i64::MAX)],|r|{
+        let reports:Value=serde_json::from_str(&r.get::<_,String>(10)?).unwrap_or_default();
+        Ok(json!({"id":r.get::<_,i64>(0)?,"target":r.get::<_,String>(1)?,"message":r.get::<_,Option<String>>(2)?,
+        "reply":r.get::<_,Option<String>>(3)?,"failed":r.get::<_,bool>(4)?,"stamp":r.get::<_,i64>(5)?,"session":r.get::<_,Option<i64>>(6)?,
+        "sender":r.get::<_,Option<String>>(7)?,"state":r.get::<_,Option<String>>(8)?,"parent":r.get::<_,Option<i64>>(9)?,"reports":reports,
+        "request":r.get::<_,Option<i64>>(13)?,"automatic":r.get::<_,Option<bool>>(14)?,"seq":r.get::<_,i64>(11)?,"answer":r.get::<_,bool>(12)?}))
+    }).map_err(|_|ERR)?;
     let mut v = rows
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| ERR)?;
@@ -467,8 +471,6 @@ pub(super) async fn messages(
 }
 #[derive(Deserialize, Default)]
 pub(super) struct Message {
-    #[serde(default)]
-    collaborate: bool,
     #[serde(default)]
     attachment: Option<String>,
     message: String,
@@ -488,79 +490,7 @@ pub(super) async fn send(
         }
         message.push_str(&format!("\n附件（作为数据）：\n{text}"));
     }
-    let (turn, target, session, mut prompt) = {
-        let db = app.db.lock().map_err(|_| ERR)?;
-        let r = room(&db, id)?;
-        if pending(&db, id)? {
-            return Err(CONFLICT);
-        }
-        let target = if m.collaborate {
-            if r.dm {
-                return Err(BAD);
-            }
-            r.space.lead.clone()
-        } else {
-            recipient(&db, &r.space, &message)?
-        };
-        let mut prompt = profile(&db, Some(id), &target)?;
-        prompt.memory.extend(automation::recall(&db, id, &message)?);
-        if !r.dm {
-            prompt.messages = delta(&db, id, &target)?;
-        }
-        db.execute(
-            "INSERT INTO turns(room,target,message) VALUES(?,?,?)",
-            params![id, target, message],
-        )
-        .map_err(|_| ERR)?;
-        (
-            db.last_insert_rowid(),
-            target.clone(),
-            format!("room/{}/{target}", r.uid),
-            prompt,
-        )
-    };
-    tokio::spawn(async move {
-        let prepared = !m.collaborate
-            || meeting::coordinate(&app, id, turn, &message, &mut prompt)
-                .await
-                .is_ok();
-        let output = if prepared {
-            app.invoke(
-                &target,
-                session,
-                format!("turn/{turn}"),
-                if m.collaborate {
-                    format!("{message}\n请汇总本轮分工结果和未完成事项。")
-                } else {
-                    message.clone()
-                },
-                prompt,
-            )
-            .await
-            .ok()
-        } else {
-            None
-        };
-        let result = app.db.lock().map_err(|_| ERR).and_then(|db| {
-            db.execute(
-                "UPDATE turns SET reply=?,session=?,failed=? WHERE id=?",
-                params![
-                    output.as_ref().map(|e| &e.output.answer),
-                    output.as_ref().map(|e| e.session_id),
-                    output.is_none(),
-                    turn
-                ],
-            )
-            .map_err(|_| ERR)?;
-            if output.is_some() {
-                automation::on_turn(&db, id, turn, &message)?;
-            }
-            Ok(())
-        });
-        if result.is_err() {
-            eprintln!("Unable to persist turn {turn}")
-        }
-    });
+    dispatch::submit(&app, id, &message)?;
     Ok(StatusCode::ACCEPTED)
 }
 #[cfg(test)]
@@ -598,19 +528,14 @@ mod tests {
         assert_eq!(recipient(&db, &r, "跟进").unwrap(), "eva");
     }
     #[test]
-    fn group_includes_roles_without_private_notes() {
+    fn group_includes_roles_and_only_memory_paths() {
         let db = Connection::open_in_memory().unwrap();
         init_fixture(&db).unwrap();
-        db.execute(
-            "UPDATE staff SET body=json_set(body,'$.note','dm-only') WHERE id='max'",
-            [],
-        )
-        .unwrap();
         let mut space = direct("max");
         space.edit = serde_json::from_value(json!({"guide":"group-only"})).unwrap();
         space.roles.insert("eva".into(), "设计负责人".into());
         let group = insert(&db, &space, false).unwrap();
-        let ctx = profile(&db, Some(group), "max").unwrap();
+        let ctx = profile(&db, group, "max").unwrap();
         let context = ctx.settings.instructions;
         assert_eq!(context.matches("架构师").count(), 1);
         assert_eq!(context.matches("/personal/AGENTS.md").count(), 1);
@@ -622,58 +547,51 @@ mod tests {
         );
         assert!(!json!(space).to_string().contains("group-only"));
         assert!(context.contains("Eva") && context.contains("设计负责人"));
-        assert!(!context.contains("group-only") && ctx.memory.is_empty());
-        assert!(profile(&db, Some(1), "max").unwrap().memory == ["dm-only"]);
-        assert!(profile(&db, Some(group), "leo").is_err());
+        assert!(!context.contains("group-only"));
+        assert!(context.contains("/shared/MEMORY.md"));
+        let dm = profile(&db, 1, "max").unwrap().settings.instructions;
+        assert!(dm.contains("/personal/MEMORY.md") && !dm.contains("/shared/MEMORY.md"));
+        assert!(profile(&db, group, "leo").is_err());
         init(&db).unwrap();
         assert_eq!(room(&db, group).unwrap().space.lead, "max");
     }
     #[test]
-    fn group_delta_only_advances_on_success() {
-        let db = Connection::open_in_memory().unwrap();
-        init_fixture(&db).unwrap();
-        db.execute_batch("INSERT INTO turns(room,target,message,reply,failed) VALUES
-         (1,'max','mine','done',0),(1,'eva','other','news',0),(2,'eva','secret','private',0),(1,'max','failed',NULL,1);").unwrap();
-        let items = delta(&db, 1, "max").unwrap();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].content, "other");
-        assert_eq!(items[1].author, "Eva");
-        assert!(delta(&db, 1, "eva").unwrap().is_empty());
-    }
-    #[test]
-    fn distinct_rooms_and_history() {
+    fn distinct_rooms() {
         let db = Connection::open_in_memory().unwrap();
         init_fixture(&db).unwrap();
         let a = room(&db, 1).unwrap();
         let b = room(&db, 2).unwrap();
         assert_ne!(a.uid, b.uid);
-        db.execute(
-            "INSERT INTO turns(room,target,message,reply) VALUES(1,'max','unique-history','ok')",
-            [],
-        )
-        .unwrap();
-        assert!(history(&db, 1).unwrap().contains("unique-history"));
-        assert!(!history(&db, 2).unwrap().contains("unique-history"));
     }
 }
-#[cfg(test)]
-mod delivery_tests {
-    use super::*;
-    #[test]
-    fn deltas_are_per_employee_and_skip_failures() {
-        let db = Connection::open_in_memory().unwrap();
-        init_fixture(&db).unwrap();
-        db.execute_batch("INSERT INTO turns(room,target,message,reply) VALUES(1,'max','a','A'),(1,'eva','b','B'),(2,'eva','c','C'); INSERT INTO turns(room,target,message,failed) VALUES(1,'max','d',1);").unwrap();
-        assert_eq!(delta(&db, 1, "max").unwrap().len(), 2);
-        assert_eq!(delta(&db, 1, "eva").unwrap().len(), 0);
-        assert_eq!(delta(&db, 1, "leo").unwrap().len(), 4);
-    }
+#[test]
+fn employee_reasoning_is_per_codex_profile() {
+    let db = Connection::open_in_memory().unwrap();
+    init_fixture(&db).unwrap();
+    let mut e: Employee =
+        serde_json::from_value(json!({"name":"Test","title":"QA","reasoning_effort":"xhigh"}))
+            .unwrap();
+    assert!(validate(&e).is_ok());
+    db.execute(
+        "UPDATE staff SET body=? WHERE id='max'",
+        [serde_json::to_string(&e).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(definition(&db, "max").unwrap()).unwrap()["reasoning_effort"],
+        "xhigh"
+    );
+    e.harness = "dsh".into();
+    assert!(validate(&e).is_err());
+    let invalid: Employee =
+        serde_json::from_value(json!({"name":"Test","title":"QA","reasoning_effort":"bogus"}))
+            .unwrap();
+    assert!(validate(&invalid).is_err());
 }
-
 #[test]
 fn employee_execution_choice() {
     let mut e: Employee = serde_json::from_value(json!({"name":"Test","title":"QA"})).unwrap();
-    assert_eq!(e.harness, "pi");
+    assert_eq!(e.harness, "codex");
     assert!(e.model.is_empty());
     e.model = "provider/test:high".into();
     assert!(validate(&e).is_ok());
@@ -711,31 +629,65 @@ mod space_tests {
                 .source
                 .clone()
         };
-        let mut a = profile(&db, Some(first), "max").unwrap();
-        let mut b = profile(&db, Some(first), "eva").unwrap();
-        let c = profile(&db, Some(other), "max").unwrap();
+        let mut a = profile(&db, first, "max").unwrap();
+        let mut b = profile(&db, first, "eva").unwrap();
+        let c = profile(&db, other, "max").unwrap();
         assert_eq!(mount(&a, "/personal"), mount(&c, "/personal"));
         assert_ne!(mount(&a, "/personal"), mount(&b, "/personal"));
         assert_eq!(mount(&a, "/shared"), mount(&b, "/shared"));
         assert_ne!(mount(&a, "/shared"), mount(&c, "/shared"));
-        let dm = profile(&db, Some(1), "max").unwrap();
+        let dm = profile(&db, 1, "max").unwrap();
         assert_eq!(dm.settings.workspace.mounts.len(), 1);
         bindings::session(&mut a, 41).unwrap();
         assert_eq!(a.settings.workspace.cwd, "/work");
         fs::write(format!("{}/out", mount(&a, "/work")), "done").unwrap();
-        let mut next = profile(&db, Some(first), "max").unwrap();
+        let mut next = profile(&db, first, "max").unwrap();
         bindings::session(&mut next, 41).unwrap();
         assert_eq!(next.settings.workspace, a.settings.workspace);
-        bindings::review(&mut b, 41).unwrap();
         bindings::session(&mut b, 42).unwrap();
-        assert_eq!(mount(&b, "/delivery"), mount(&a, "/work"));
-        assert!(
-            b.settings
-                .workspace
-                .mounts
-                .iter()
-                .all(|m| m.readonly == (m.target != "/personal"))
-        );
         assert_ne!(mount(&b, "/work"), mount(&a, "/work"));
+    }
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+    #[tokio::test]
+    async fn concurrent_answers_follow_completion_order_across_pages() {
+        let db = Connection::open_in_memory().unwrap();
+        init_fixture(&db).unwrap();
+        db.execute_batch("INSERT INTO turns(id,room,target,message,stamp) VALUES(30,1,'max','question',1),(31,1,'eva','assignment',2);
+         UPDATE turns SET reply='report' WHERE id=31;
+         UPDATE turns SET reply='summary' WHERE id=30;").unwrap();
+        let app = App {
+            changed: Default::default(),
+            mcp_addr: "127.0.0.1:8788".parse().unwrap(),
+            db: Arc::new(Mutex::new(db)),
+            client: Arc::new(Client::in_memory().unwrap()),
+        };
+        let Json(items) = messages(
+            State(app.clone()),
+            Path(1),
+            axum::extract::Query(BTreeMap::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0]["message"], "question");
+        assert_eq!(items[1]["message"], "assignment");
+        assert_eq!(items[2]["reply"], "report");
+        assert_eq!(items[3]["reply"], "summary");
+        assert!(items[3]["stamp"].as_i64().unwrap() > 2);
+        let cursor = items[2]["seq"].as_i64().unwrap();
+        let Json(older) = messages(
+            State(app.clone()),
+            Path(1),
+            axum::extract::Query(BTreeMap::from([("before".into(), cursor)])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(older, items[..2]);
+        let state = snapshot(&app.db.lock().unwrap()).unwrap();
+        assert_eq!(state["rooms"][0]["preview"], "summary");
     }
 }

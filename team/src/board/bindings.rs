@@ -186,14 +186,14 @@ pub(super) fn config(
 pub(super) fn defaults(ctx: &mut Conversation, member: &str, group: Option<i64>) -> Result<()> {
     ctx.settings.workspace.cwd = "/work".into();
     mount(ctx, directory("employees", member)?, "/personal", false);
-    ctx.settings
-        .instructions
-        .push_str("\n/personal/AGENTS.md 个人指南（跨群持久目录）");
+    ctx.settings.instructions.push_str(
+        "\n/personal/AGENTS.md 个人指南，/personal/MEMORY.md 个人长期记忆（跨群，按需读写）。",
+    );
     if let Some(id) = group {
         mount(ctx, directory("groups", &id.to_string())?, "/shared", false);
         ctx.settings
             .instructions
-            .push_str("\n/shared/AGENTS.md 群指南（共享目录）");
+            .push_str("\n/shared/AGENTS.md 群指南，/shared/MEMORY.md 群长期记忆（按需读写）。");
     }
     ctx.settings
         .workspace
@@ -203,18 +203,22 @@ pub(super) fn defaults(ctx: &mut Conversation, member: &str, group: Option<i64>)
 }
 
 pub(super) fn session(ctx: &mut Conversation, id: i64) -> Result<()> {
-    let review = ctx
-        .settings
-        .workspace
+    mount(ctx, directory("sessions", &id.to_string())?, "/work", false);
+    let w = &ctx.settings.workspace;
+    let readonly = w
         .mounts
         .iter()
-        .any(|m| m.target == "/delivery");
-    mount(
-        ctx,
-        directory("sessions", &id.to_string())?,
-        "/work",
-        review,
-    );
+        .filter(|m| m.readonly && m.target.starts_with("/workspace/"))
+        .map(|m| m.target.as_str())
+        .collect::<Vec<_>>();
+    ctx.settings
+        .instructions
+        .push_str(&format!("\n工作目录 {}", w.cwd));
+    if !readonly.is_empty() {
+        ctx.settings
+            .instructions
+            .push_str(&format!("，只读 {}", readonly.join("、")));
+    }
     ctx.settings
         .instructions
         .push_str("\n/work 会话工作区。项目指南位于项目目录的 AGENTS.md。");
@@ -222,49 +226,6 @@ pub(super) fn session(ctx: &mut Conversation, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn review(ctx: &mut Conversation, work: i64) -> Result<()> {
-    mount(
-        ctx,
-        directory("sessions", &work.to_string())?,
-        "/delivery",
-        true,
-    );
-    for m in &mut ctx.settings.workspace.mounts {
-        if !matches!(m.target.as_str(), "/personal" | "/harness-config") {
-            m.readonly = true
-        }
-    }
-    ctx.settings
-        .instructions
-        .push_str("\n/delivery 是执行者本次任务的工作区。复核期间交付目录与项目目录均为只读。");
-    if ctx.settings.workspace.cwd == "/work" {
-        ctx.settings.workspace.cwd = "/delivery".into()
-    }
-    Ok(())
-}
-
-pub(super) fn task(app: &App, d: &Draft, work: Option<i64>) -> Result<Conversation> {
-    let db = app.db.lock().map_err(|_| ERR)?;
-    let mut ctx = chat::profile(
-        &db,
-        d.room,
-        if work.is_some() {
-            &d.reviewer
-        } else {
-            &d.owner
-        },
-    )?;
-    if let Some(room) = d.room {
-        ctx.memory.push(chat::history(&db, room)?);
-        ctx.memory
-            .extend(chat::automation::recall(&db, room, &d.title)?);
-    }
-    merge(&db, &mut ctx, &d.resources, d.workspace)?;
-    if let Some(sid) = work {
-        review(&mut ctx, sid)?
-    }
-    Ok(ctx)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,7 +267,7 @@ mod config_tests {
             [path.to_str().unwrap()],
         )
         .unwrap();
-        for harness in ["pi", "dsh", "codex", "mcode"] {
+        for harness in ["dsh", "codex", "mcode"] {
             let mut ctx = Conversation::default();
             config(&db, &mut ctx, Some(1), harness).unwrap();
             assert_eq!(ctx.settings.workspace.cwd, "/tmp");

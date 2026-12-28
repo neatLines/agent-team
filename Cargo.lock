@@ -1045,6 +1045,7 @@ version = "0.1.0"
 dependencies = [
  "async-stream",
  "axum",
+ "libc",
  "managed-agents-sdk",
  "rusqlite",
  "serde",

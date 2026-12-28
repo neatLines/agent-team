@@ -1,8 +1,8 @@
 //! Async managed sessions and a lower-level blocking ADX client.
-mod cli;
+mod acp;
 pub mod sessions;
+pub use acp::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-pub use cli::*;
 use reqwest::{Method, blocking::Client};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,8 +15,25 @@ const API: &str = "/api/environment/v1/environments";
 pub struct Capacity {
     cpu: std::num::NonZeroU32,
     memory: std::num::NonZeroU32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mem_limit: Option<u32>,
 }
 impl Capacity {
+    /// Set execution ceilings in millicores and MiB. Each must cover its request.
+    pub fn with_limits(mut self, cpu: u32, memory: u32) -> std::io::Result<Self> {
+        if cpu < self.cpu.get() || memory < self.memory.get() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CPU and memory limits must cover their requests",
+            ));
+        }
+        self.cpu_limit = Some(cpu);
+        self.mem_limit = Some(memory);
+        Ok(self)
+    }
+
     pub fn new(cpu: u32, memory: u32) -> std::io::Result<Self> {
         let positive = |value| {
             std::num::NonZeroU32::new(value).ok_or_else(|| {
@@ -29,6 +46,8 @@ impl Capacity {
         Ok(Self {
             cpu: positive(cpu)?,
             memory: positive(memory)?,
+            cpu_limit: None,
+            mem_limit: None,
         })
     }
 }
@@ -37,6 +56,8 @@ impl Default for Capacity {
         Self {
             cpu: std::num::NonZeroU32::new(1000).unwrap(),
             memory: std::num::NonZeroU32::new(1024).unwrap(),
+            cpu_limit: None,
+            mem_limit: None,
         }
     }
 }
@@ -171,7 +192,14 @@ impl Adx {
         if workspace.cwd != "/tmp" && !workspace.mounts.iter().any(|m| m.target == workspace.cwd) {
             return Err("invalid cwd".into());
         }
-        let v=self.request(Method::POST,API,json!({"name":format!("session-{}",Uuid::new_v4()),"namespace":"default","rootfs":{"type":"image","imageurl":image},"inheritEntrypoint":false,"cpu":capacity.cpu,"memory":capacity.memory,"failover":false,"processUser":{"uid":1000,"gid":1000},"mounts":mounts,"idleTimeoutSeconds":idle,"idleAction":"pause","pauseOptions":{"storage":"local","retention":{"kind":"ttl","ttlSeconds":ttl}},"createTimeoutSeconds":120,"initCallTimeoutSeconds":30}),130)?;
+        let mut body = json!({"name":format!("session-{}",Uuid::new_v4()),"namespace":"default","rootfs":{"type":"image","imageurl":image},"inheritEntrypoint":false,"failover":false,"processUser":{"uid":1000,"gid":1000},"mounts":mounts,"idleTimeoutSeconds":idle,"idleAction":"pause","pauseOptions":{"storage":"local","retention":{"kind":"ttl","ttlSeconds":ttl}},"createTimeoutSeconds":120,"initCallTimeoutSeconds":30});
+        for (key, value) in serde_json::to_value(capacity)?
+            .as_object()
+            .ok_or("invalid capacity")?
+        {
+            body[key] = value.clone();
+        }
+        let v = self.request(Method::POST, API, body, 130)?;
         if v["status"] != "running" {
             return Err("environment unavailable".into());
         }

@@ -135,12 +135,31 @@ impl Lease {
             .filter_map(|m| m.target.strip_prefix("/run/secrets/"))
             .collect()
     }
-    pub fn redact(&self, mut text: String) -> Result<String> {
+    pub fn redact(&self, text: String) -> Result<String> {
+        self.mask(text, false)
+    }
+    pub fn preview(&self, text: String) -> Result<String> {
+        self.mask(text, true)
+    }
+    fn mask(&self, mut text: String, partial: bool) -> Result<String> {
         for m in &self.workspace.mounts {
             if m.target.starts_with("/run/secrets/") {
                 let s = fs::read_to_string(Path::new(&m.source).join("value"))?;
                 if !s.is_empty() {
-                    text = text.replace(&s, "[redacted]")
+                    let secret = s.trim_end();
+                    if secret.is_empty() {
+                        continue;
+                    }
+                    text = text.replace(secret, "[redacted]");
+                    // Never stream the beginning of a credential split across ACP chunks.
+                    if partial
+                        && let Some((len, _)) = secret
+                            .char_indices()
+                            .rev()
+                            .find(|(i, _)| *i > 0 && text.ends_with(&secret[..*i]))
+                    {
+                        text.truncate(text.len() - len);
+                    }
                 }
             }
         }

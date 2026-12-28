@@ -9,18 +9,17 @@ const resourceSummary=bindings=>(bindings||[]).map(b=>`<p>${esc(resourceName(b.i
 
 const isConfig=item=>isDirectory(item)&&(Object.values(db.defaults).includes(item.id)||Object.values(db.staff).some(e=>e.config_dir===item.id))
 
-function resourcePicker(scope,data={},group=null){
+function resourcePicker(scope,data={}){
  const assigned=new Set((data.resources||[]).map(x=>x.id))
  const items=resources().filter(item=>assigned.has(item.id)||!isConfig(item))
    .sort((a,b)=>Number(assigned.has(b.id))-Number(assigned.has(a.id)))
- const auto='<p>'+({employee:'自动创建个人目录 /personal，随员工跨群使用。',group:'自动创建群共享目录 /shared，成员各自使用独立的 /work。',task:'每个执行会话自动获得 /work，复核人通过 /delivery 只读查看交付。'}[scope])+'</p>'
- if(!items.length)return auto+(group?.workspace?'<p>沿用群主目录 · '+esc(resourceName(group.workspace))+'</p>':'')
+ const auto='<p>'+({employee:'自动创建个人目录 /personal，随员工跨群使用。',group:'自动创建群共享目录 /shared，成员各自使用独立的 /work。'}[scope])+'</p>'
+ if(!items.length)return auto
  const modes=data.resources||[]
- const scopeLabel={employee:'员工附加资源',group:'群附加资源',task:'本次任务附加资源'}[scope]
- const title=group?.workspace?'沿用群目录 · '+resourceName(group.workspace):'会话工作区 · /work'
+ const scopeLabel={employee:'员工附加资源',group:'群附加资源'}[scope]
+ const title='会话工作区 · /work'
  return auto+`<details open class="resourcePicker"><summary>${scopeLabel} · 已分配 <span data-count>${assigned.size}</span></summary>
  ${scope==='employee'?'<small>直接分配给员工，私聊和群聊均可用。群授权仅在对应群内生效。</small>':''}
- ${scope==='task'&&group?.resources?.length?`<small>群已分配 · ${group.resources.map(x=>esc(resourceName(x.id))+'（'+resourceModes[x.mode]+'）').join('、')}</small>`:''}
  <div class="resourceChoices">${items.map(item=>{
   const mode=modes.find(x=>x.id===item.id)?.mode
   const choices=!isDirectory(item)?['use']:['readonly','shared']
@@ -62,7 +61,7 @@ document.addEventListener('change',event=>{
 function projectsPage(){
  main.innerHTML=`<section class="sheet projects"><div>
  <div class="between"><h1>资源</h1>${btn('createResource','添加资源','plus','primary')}</div>
- <p>个人目录 /personal、群共享目录 /shared 和会话工作区 /work 自动挂载。可为员工、群和任务额外分配目录、凭据或技能。</p>
+ <p>个人目录 /personal、群共享目录 /shared 和会话工作区 /work 自动挂载。可为员工和群额外分配目录、凭据或技能。</p>
  <div id="catalog"></div>
  <div class="between"><h2>项目群</h2>${btn('group','新建任务群','plus','line')}</div>
  <div id="groupCatalog"></div></div></section>`
@@ -75,14 +74,14 @@ function drawCatalog(){
  const cards=resources().map(item=>{
    const uses=xs=>xs.filter(x=>x.config_dir===item.id||x.resources?.some(b=>b.id===item.id)).length
    const config=isConfig(item)
-   const extra=[...Object.values(db.staff),...groups,...db.tasks.map(t=>t.input)].some(x=>x.resources?.some(b=>b.id===item.id))
+   const extra=[...Object.values(db.staff),...groups].some(x=>x.resources?.some(b=>b.id===item.id))
    return `<article class="panel resourceCard">
      <small>${icon('projects')} ${config?'原生配置目录':resourceKinds[item.kind]}</small>
      <h2>${esc(item.name)}</h2>
      <dl><dt>${item.kind==='secret'?'变量名':'来源'}</dt><dd>${esc(item.source||'Team 托管')}</dd>
      ${config?'<dt>原生配置</dt><dd><code>/harness-config</code></dd>':''}
      ${!config||extra?`<dt>沙箱路径</dt><dd><code>${esc(resourceTarget(item))}</code></dd>`:''}</dl>
-     <footer><small>${uses(Object.values(db.staff))} 位员工 · ${uses(groups)} 个群 · ${uses(db.tasks.filter(t=>t.stage!=='done').map(t=>t.input))} 项未完成任务</small>
+     <footer><small>${uses(Object.values(db.staff))} 位员工 · ${uses(groups)} 个群</small>
      ${btn('unregister',item.kind==='secret'?'删除凭据':'解除注册','','line',item.id)}</footer></article>`
  }).join('')
  catalog.innerHTML=cards?`<div class="resourceCards">${cards}</div>`:'<p class="panel">暂无附加资源。可以创建托管目录、注册外部目录、技能或添加凭据。</p>'
@@ -140,7 +139,7 @@ async function unregister(id){
  busy=true
  try{
    const res=await fetch('/api/resources/'+id,{method:'DELETE'})
-   if(res.status===409)throw Error('资源仍在使用，请先解除员工和群的关联，并完成使用该资源的任务。')
+   if(res.status===409)throw Error('资源仍在使用，请先解除员工和群的关联。')
    if(!res.ok)throw Error('操作失败，请刷新后重试')
    await refresh(true)
    notify(secret?'凭据已删除':'已解除注册')

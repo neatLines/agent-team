@@ -1,6 +1,6 @@
 # Agent Team
 
-基于 ADX Core 的单机 AI 开发团队。Team 将多个原生 Coding Agent 组织成可以私聊、组群、分派任务和独立复核的工作台。Managed Agents SDK 可以单独嵌入其他 Rust 应用。
+基于 ADX Core 的单机 AI 开发团队。Team 将多个原生 Coding Agent 组织成可以私聊、组群、点名协作和跟踪进度的工作台。Managed Agents SDK 可以单独嵌入其他 Rust 应用。
 
 | 目标 | 从这里开始 |
 | --- | --- |
@@ -29,13 +29,15 @@
 ```text
 浏览器
   └─ Team（Rust 应用，Web 与业务 API）
-       ├─ 员工、群聊、授权、长期记忆、任务和验收 → team.db
+       ├─ 员工、群聊、授权、定时汇报 → team.db
+       ├─ 个人与群长期记忆 → 各自目录的 MEMORY.md
        └─ Managed Agents SDK（进程内 Rust 库）
             ├─ Agent、Session、事件、检查点 → sessions.db
+            ├─ 独立原生会话目录 → /agent-state
             └─ 环境绑定与 CLI 适配 → ADX Core → Execd → 原生 CLI → 模型服务
 ```
 
-Cargo 工作区的依赖方向为 `team → managed-agents-sdk`。目前支持 Pi、Codex、DSH 和 MiniMax Code。继续阅读 [Team 如何组织协作](team/README.md#协作设计) 和 [SDK 如何恢复会话](managed-agents-sdk/README.md#会话设计)。
+Cargo 工作区的依赖方向为 `team → managed-agents-sdk`。目前通过 ACP 支持 Codex、DSH 和 MiniMax Code。继续阅读 [Team 如何组织协作](team/README.md#协作设计) 和 [SDK 如何恢复会话](managed-agents-sdk/README.md#会话设计)。
 
 ## 使用前须知
 
@@ -51,7 +53,7 @@ Cargo 工作区的依赖方向为 `team → managed-agents-sdk`。目前支持 P
 cargo fmt --all -- --check
 cargo test --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-node --test team/tests/resources.mjs
+node --test team/tests/*.mjs
 bash team/tests/paths.sh
 ```
 

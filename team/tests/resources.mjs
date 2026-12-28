@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs'
 import {runInNewContext} from 'node:vm'
 
 const employee={config_dir:1,resources:[{id:3,mode:'use'}]}
-const db={defaults:{pi:2},staff:{a:employee,b:{config_dir:1}},rooms:[],tasks:[],resources:[
+const db={defaults:{codex:2},staff:{a:employee,b:{config_dir:1}},rooms:[],resources:[
  {id:1,kind:'directory',name:'Login',target:'/workspace/1'},
  {id:2,kind:'directory',name:'Default',target:'/workspace/2'},
  {id:3,kind:'skill',name:'Review',target:'/skills/review'},

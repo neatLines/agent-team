@@ -1,431 +1,447 @@
+use super::native::{Checkpoint, Native};
 use super::*;
-use crate::{Adx, Cli, Progress};
+use crate::{Adx, Cli, Interaction, Progress};
 use serde_json::{Value, json};
 use std::time::Instant;
-use uuid::Uuid;
-type Reply = (ModelOutput, Option<Value>);
 
-fn prompt(
-    ctx: &RunContext,
-    profile: &Profile,
-    message: &str,
-    prev: &Value,
-) -> (String, Vec<String>) {
-    let mut parts = vec![];
-    if prev.is_null() {
-        let mut info = vec![profile.instructions.clone(), ctx.instructions.clone()];
-        let w = &ctx.workspace;
-        let ro: Vec<_> = w
-            .mounts
-            .iter()
-            .filter(|m| {
-                m.readonly
-                    && !m.target.starts_with("/run/secrets/")
-                    && !m.target.starts_with("/skills/")
-                    && m.target != "/harness-config"
-            })
-            .map(|m| m.target.as_str())
-            .collect();
-        let mut dirs = format!("工作目录 {}", w.cwd);
-        if !ro.is_empty() {
-            dirs.push_str(&format!("，只读 {}", ro.join("、")))
-        }
-        info.push(dirs);
-        info.retain(|s| !s.is_empty());
-        parts.push(format!("【会话指令与工作环境】\n{}", info.join("\n")));
-    }
-    let mut seen: Vec<String> = serde_json::from_value(prev["seen"].clone()).unwrap_or_default();
-    let extra: Vec<_> = ctx
-        .messages
-        .iter()
-        .filter(|m| {
-            if seen.contains(&m.id) {
-                false
-            } else {
-                seen.push(m.id.clone());
-                true
-            }
-        })
-        .collect();
-    if !ctx.memory.is_empty() {
-        parts.push(format!("参考资料：{}", json!(ctx.memory)))
-    }
-    if !extra.is_empty() {
-        parts.push(format!("新增外部消息：{}", json!(extra)))
-    }
-    parts.push(message.into());
-    seen.drain(..seen.len().saturating_sub(2048));
-    (parts.join("\n"), seen)
-}
-fn invoke(profile: Profile, p: &Value, db: &Db) -> Option<Reply> {
-    let id = p["run_id"].as_i64()?;
-    let key = p["env_key"].as_str()?;
-    let adapter = profile.adapter.as_deref().unwrap_or("pi");
-    let tool = |name: &str, detail: &str| {
-        if let Ok(c) = db.lock() {
-            let _ = c.execute(
-                "UPDATE live SET tools=json_insert(tools,'$[#]',json(?)) WHERE run=?",
-                params![json!({"name":name,"detail":detail}).to_string(), id],
-            );
-        }
-    };
-    let start = Instant::now();
-    let limit = profile.timeout_seconds.unwrap_or(600);
-    let run = || -> crate::Result<Reply> {
-        let ctx: RunContext = serde_json::from_value(p["context"].clone())?;
-        let adx = Adx::from_env()?;
-        let (mut lease, reused) =
-            lease::Lease::acquire(&db.runtime, &adx, key, adapter, ctx.workspace.clone())?;
-        let env = &lease.env;
-        tool("environment", &env.id);
-        tool(if reused { "reuse" } else { "create" }, adapter);
-        let persistent = ctx
-            .workspace
-            .mounts
-            .iter()
-            .any(|m| m.target == "/personal" && !m.readonly);
-        let root = if persistent {
-            format!("/personal/.agents/{adapter}")
-        } else {
-            "/tmp".into()
-        };
-        let prior = &p["checkpoint"];
-        let old = prior["dir"].as_str().and_then(|s| Uuid::parse_str(s).ok());
-        let home_for = |dir| format!("{root}/team-cli-{dir}");
-        let mut checkpoint = &Value::Null;
-        if prior["adapter"] == adapter
-            && let Some(dir) = old
-            && let Some(commit) = prior["commit"]
-                .as_str()
-                .and_then(|s| Uuid::parse_str(s).ok())
-        {
-            let marker = format!("{}/commit", home_for(dir));
-            let status = adx.exec(
-                env,
-                "/tmp",
-                &format!("test \"$(cat {marker})\" = {commit} && rm {marker}"),
-                &json!({}),
-            )?;
-            if status["exit_code"] == 0 {
-                checkpoint = prior;
-            }
-        }
-        let dir = if checkpoint.is_null() {
-            Uuid::new_v4()
-        } else {
-            old.ok_or("invalid checkpoint")?
-        };
-        let home = home_for(dir);
-        let session = checkpoint["session"].as_str();
-        let (text, seen) = prompt(
-            &ctx,
-            &profile,
-            p["message"].as_str().ok_or("missing message")?,
-            checkpoint,
-        );
-        tool(
-            adapter,
-            if session.is_some() {
-                "原生会话续接"
-            } else {
-                "原生会话建立"
-            },
-        );
-        let cli = Cli {
-            model: &profile.model,
-            adapter,
-            home: &home,
-            session,
-            cwd: &ctx.workspace.cwd,
-            credentials: lease.keys(),
-            envs: lease.envs(),
-            timeout: limit,
-        };
-        let reply = adx.send(
-            env,
-            cli,
-            &text,
-            || jobs::control(db, id, start, limit),
-            |event| match event {
-                Progress::Tool(name) => tool(&name, adapter),
-                Progress::Paused => jobs::acknowledge(db, id, true),
-                Progress::Resumed => jobs::acknowledge(db, id, false),
-            },
-        )?;
-        let answer = lease.redact(reply.answer.trim().into())?;
-        let commit = Uuid::new_v4();
-        adx.check(env, &format!("printf %s {commit} >{home}/commit"))?;
-        lease.home = Some(home);
-        lease.save(&db.runtime.bindings, key, false)?;
-        tool("idle", &env.id);
-        db.lock().map_err(|_| "database busy")?.execute(
-            "UPDATE live SET model=?,input=?,output=? WHERE run=?",
-            params![
-                reply.model,
-                i64::try_from(reply.input)?,
-                i64::try_from(reply.output)?,
-                id
-            ],
-        )?;
-        Ok((
-            ModelOutput {
-                answer,
-                model: reply.model,
-            },
-            Some(
-                json!({"adapter":adapter,"dir":dir.to_string(),"commit":commit.to_string(),"session":reply.session,"seen":seen}),
-            ),
-        ))
-    };
-    let result = run();
-    jobs::finish(db, id);
-    if let Err(error) = &result {
-        eprintln!("session execution failed: {error}");
-        tool("error", "ADX 会话执行失败");
-        if lease::release(&db.runtime.bindings, key).is_err() {
-            tool("cleanup", "pending")
-        }
-    }
-    result.ok()
-}
-
-pub(crate) fn execute(
-    db: Db,
+struct Execution {
     id: i64,
+    sid: i64,
+    key: String,
+    profile: Profile,
     input: RunInput,
-    call: impl FnOnce(&serde_json::Value, Profile) -> Option<Reply>,
-) -> SdkResult<Event> {
-    let context = serde_json::to_string(&input.context).map_err(|_| ERR)?;
-    let (run_id, checkpoint, key, profile) = {
-        let mut conn = db.lock().map_err(|_| ERR)?;
-        let tx = conn.transaction().map_err(|_| ERR)?;
-        let previous = tx
-            .query_row(
-                "SELECT r.id, r.message, p.state, p.result
-             FROM runs r JOIN message_results p ON p.run=r.id
-             WHERE r.sid=? AND r.request=?",
-                params![id, input.request_id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|_| ERR)?;
-        if let Some((rid, text, state, result)) = previous {
-            let old: Option<String> = tx
-                .query_row("SELECT body FROM run_context WHERE run=?", [rid], |r| {
-                    r.get(0)
-                })
-                .optional()
-                .map_err(|_| ERR)?;
-            if old.map_or(input.context != Default::default(), |v| v != context)
-                || text != input.message
-                || state == "pending"
-            {
-                return Err(Error::Conflict);
-            }
-            let json = result.ok_or(Error::Harness)?;
-            return Ok(event(
-                id,
-                input.request_id,
-                text,
-                serde_json::from_str(&json).map_err(|_| ERR)?,
-            ));
-        }
-        if tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM archives WHERE sid=?)",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )
-            .map_err(|_| ERR)?
+    prior: Option<Checkpoint>,
+}
+
+type Worker = tokio::task::JoinHandle<SdkResult<MessageResult>>;
+
+fn identity(ctx: &RunContext) -> SdkResult<String> {
+    let mut stable = ctx.clone();
+    for server in &mut stable.mcp_servers {
+        server.headers.clear();
+    }
+    serde_json::to_string(&stable).map_err(|_| ERR)
+}
+
+// Admission, deduplication and choosing the effective profile are a single transaction.
+fn admit(db: &Db, sid: i64, input: &RunInput) -> SdkResult<(i64, Option<Execution>)> {
+    if input.request_id.trim().is_empty() || input.message.trim().is_empty() {
+        return Err(Error::Invalid);
+    }
+    let context = identity(&input.context)?;
+    let mut c = db.lock().map_err(|_| ERR)?;
+    let tx = c.transaction().map_err(|_| ERR)?;
+    let previous = tx
+        .query_row(
+            "SELECT r.id,r.message,c.body FROM runs r LEFT JOIN run_context c ON c.run=r.id
+         WHERE r.sid=? AND r.request=?",
+            params![sid, input.request_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| ERR)?;
+    if let Some((id, msg, old)) = previous {
+        if msg != input.message
+            || old.map_or(input.context != RunContext::default(), |v| v != context)
         {
             return Err(Error::Conflict);
         }
-        // Admit and execute against the same profile, even if edited mid-run.
-        let agent_id: String = tx
-            .query_row("SELECT agent FROM sessions WHERE id=?", [id], |r| r.get(0))
-            .map_err(|_| ERR)?;
-        let profile = profiles::get_profile(&tx, &agent_id)?;
-        if profile.disabled {
-            return Err(Error::Forbidden);
-        }
-        let busy: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs r JOIN message_results p ON p.run=r.id
-              WHERE sid=? AND p.state IN ('pending','cancelling'))",
-                [id],
-                |r| r.get(0),
-            )
-            .map_err(|_| ERR)?;
-        if busy {
-            return Err(Error::Conflict);
-        }
-        let config = session::settings(&tx, id)?;
-        if config.workspace != input.context.workspace
-            || config.instructions != input.context.instructions
-        {
-            return Err(Error::Conflict);
-        }
-        let execution: i64 = tx
-            .query_row(
-                "INSERT INTO runs(sid,request,message) VALUES(?,?,?) RETURNING id",
-                params![id, input.request_id, input.message],
-                |r| r.get(0),
-            )
-            .map_err(|_| ERR)?;
-        tx.execute(
-            "INSERT INTO message_results(run,state) VALUES (?,'pending')",
-            [execution],
-        )
-        .map_err(|_| ERR)?;
-        tx.execute(
-            "INSERT INTO run_context VALUES(?,?)",
-            params![execution, context],
-        )
-        .map_err(|_| ERR)?;
-        tx.execute("INSERT INTO live(run) VALUES(?)", [execution])
-            .map_err(|_| ERR)?;
-        let checkpoint: Option<String> = tx
-            .query_row("SELECT body FROM checkpoints WHERE sid=?", [id], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(|_| ERR)?;
-        let checkpoint = checkpoint
-            .map(|v| serde_json::from_str::<serde_json::Value>(&v))
-            .transpose()
-            .map_err(|_| ERR)?;
-        let key = env_key(&tx, id)?;
-        tx.commit().map_err(|_| ERR)?;
-        (execution, checkpoint, key, profile)
-    };
-    // Release the SQLite lock before waiting on the external model.
-    let payload = serde_json::json!({"session_id":id,"env_key":key,"run_id":run_id,"message":input.message,"context":input.context,"checkpoint":checkpoint});
-    let (output, next) = call(&payload, profile).unzip();
-    let mut conn = db.lock().map_err(|_| ERR)?;
-    let tx = conn.transaction().map_err(|_| ERR)?;
-    tx.execute("UPDATE live SET elapsed=cast((julianday('now')-started)*86400000 as integer),text=? WHERE run=?",params![output.as_ref().map(|o|o.answer.as_str()).unwrap_or_default(),run_id]).map_err(|_|ERR)?;
-    if tx
-        .execute(
-            "UPDATE message_results SET state='cancelled' WHERE run=? AND state='cancelling'",
-            [run_id],
-        )
-        .map_err(|_| ERR)?
-        == 1
+        return Ok((id, None));
+    }
+    let a = live::idle(&tx, sid)?;
+    let profile = events::snapshot(&tx, sid)?;
+    if profiles::get_profile(&tx, &a.id)?.disabled {
+        return Err(Error::Forbidden);
+    }
+    let config = session::settings(&tx, sid)?;
+    if config.workspace != input.context.workspace
+        || config.instructions != input.context.instructions
+        || config.mcp_servers != input.context.mcp_servers
     {
-        tx.execute("UPDATE live SET text='' WHERE run=?", [run_id])
-            .map_err(|_| ERR)?;
-        tx.commit().map_err(|_| ERR)?;
         return Err(Error::Conflict);
     }
-    if let Some(state) = next.flatten() {
-        tx.execute(
-            "INSERT INTO checkpoints VALUES(?,?) ON CONFLICT(sid) DO UPDATE SET body=excluded.body",
-            params![id, state.to_string()],
+    let prior = tx
+        .query_row("SELECT body FROM checkpoints WHERE sid=?", [sid], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(|_| ERR)?
+        .map(|body| serde_json::from_str(&body).map_err(|_| Error::RecoveryRequired))
+        .transpose()?;
+    let key = env_key(&tx, sid)?;
+    let id = tx
+        .query_row(
+            "INSERT INTO runs(sid,request,message) VALUES(?,?,?) RETURNING id",
+            params![sid, input.request_id, input.message],
+            |row| row.get(0),
         )
         .map_err(|_| ERR)?;
-    }
-    let encoded = output
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|_| ERR)?;
-    let state = if output.is_some() { "done" } else { "unknown" };
     tx.execute(
-        "UPDATE message_results SET state=?,result=? WHERE run=?",
-        params![state, encoded, run_id],
+        "INSERT INTO message_results(run,state) VALUES(?,'pending')",
+        [id],
     )
     .map_err(|_| ERR)?;
+    tx.execute("INSERT INTO run_context VALUES(?,?)", params![id, context])
+        .map_err(|_| ERR)?;
+    tx.execute("INSERT INTO live(run) VALUES(?)", [id])
+        .map_err(|_| ERR)?;
     tx.commit().map_err(|_| ERR)?;
-    let answer = output.ok_or(Error::Harness)?;
-    Ok(event(id, input.request_id, input.message, answer))
+    Ok((
+        id,
+        Some(Execution {
+            id,
+            sid,
+            key,
+            profile,
+            input: input.clone(),
+            prior,
+        }),
+    ))
 }
 
-pub(super) async fn run(db: Db, id: i64, input: RunInput) -> SdkResult<Event> {
-    tokio::task::spawn_blocking(move || {
-        execute(db.clone(), id, input, |message, profile| {
-            invoke(profile, message, &db)
+pub(super) fn start(
+    db: Db,
+    sid: i64,
+    input: &RunInput,
+    listener: crate::Listener,
+) -> SdkResult<(i64, Option<Worker>)> {
+    let (id, execution) = admit(&db, sid, input)?;
+    let worker = execution.map(|job| {
+        tokio::task::spawn_blocking(move || {
+            let outcome = job.invoke(&db, listener);
+            job.finish(&db, outcome)
         })
-    })
-    .await
-    .map_err(|_| ERR)?
+    });
+    Ok((id, worker))
+}
+
+pub(super) async fn send(
+    db: Db,
+    sid: i64,
+    input: &RunInput,
+    listener: crate::Listener,
+) -> SdkResult<MessageResult> {
+    let (id, worker) = start(db.clone(), sid, input, listener)?;
+    if let Some(worker) = worker {
+        return worker.await.map_err(|_| ERR)?;
+    }
+    let c = db.lock().map_err(|_| ERR)?;
+    let (state, body): (String, Option<String>) = c
+        .query_row(
+            "SELECT state,result FROM message_results WHERE run=?",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| ERR)?;
+    match state.as_str() {
+        "done" => Ok(MessageResult {
+            session_id: sid,
+            request_id: input.request_id.clone(),
+            message: input.message.clone(),
+            output: serde_json::from_str(&body.ok_or(ERR)?).map_err(|_| ERR)?,
+        }),
+        "pending" | "cancelling" => Err(Error::Conflict),
+        "cancelled" => Err(Error::Cancelled),
+        "timed_out" => Err(Error::TimedOut),
+        "unknown" => Err(Error::Unknown),
+        "failed" if body.as_deref() == Some(RECOVERY) => Err(Error::RecoveryRequired),
+        _ => Err(Error::Harness),
+    }
+}
+
+const RECOVERY: &str = r#"{"reason":"recovery_required"}"#;
+enum Outcome {
+    Confirmed(Box<crate::Reply>, Option<Checkpoint>),
+    Error(Error),
+}
+
+impl Execution {
+    fn record(&self, db: &Db, kind: EventKind, data: Value) -> SdkResult<()> {
+        let c = db.lock().map_err(|_| ERR)?;
+        events::record(&c, self.sid, Some(&self.input.request_id), kind, data)
+    }
+
+    fn tool(&self, db: &Db, name: &str, detail: &str) -> SdkResult<()> {
+        db.lock()
+            .map_err(|_| ERR)?
+            .execute(
+                "UPDATE live SET tools=json_insert(tools,'$[#]',json(?)) WHERE run=?",
+                params![json!({"name":name,"detail":detail}).to_string(), self.id],
+            )
+            .map_err(|_| ERR)?;
+        Ok(())
+    }
+
+    fn invoke(&self, db: &Db, mut listener: crate::Listener) -> Outcome {
+        let adapter = self.profile.adapter.as_deref().unwrap_or("codex");
+        let start = Instant::now();
+        if !db.runtime.images.contains_key(adapter) {
+            let _ = self.tool(db, "error", "missing adapter image");
+            return Outcome::Error(Error::Harness);
+        }
+        let limit = db.runtime.execution_limit(&self.profile);
+        let ctx = &self.input.context;
+        let mut ready = false;
+        let mut acquired = false;
+        let mut run = || -> crate::Result<Outcome> {
+            let mut workspace = ctx.workspace.clone();
+            let native = Native::prepare(
+                &db.runtime,
+                &self.key,
+                &mut workspace,
+                self.prior.as_ref(),
+                &self.profile,
+                ctx,
+                &self.input.message,
+            )?;
+            let adx = Adx::from_env()?;
+            let (mut lease, reused) =
+                lease::Lease::acquire(&db.runtime, &adx, &self.key, adapter, workspace)?;
+            acquired = true;
+            let env = &lease.env;
+            self.tool(db, "environment", &env.id)?;
+            self.tool(db, if reused { "reuse" } else { "create" }, adapter)?;
+            self.record(
+                db,
+                EventKind::EnvironmentReady,
+                json!({"id":env.id,"reused":reused,"cwd":ctx.workspace.cwd,
+                    "workspace":native.workspace_status(self.prior.as_ref(),reused)}),
+            )?;
+            let mut envs = lease.envs();
+            for server in &ctx.mcp_servers {
+                if let Ok(url) = reqwest::Url::parse(&server.url)
+                    && let Some(host) = url.host_str()
+                    && host
+                        .parse::<std::net::Ipv4Addr>()
+                        .is_ok_and(|ip| ip.is_private())
+                {
+                    for key in ["NO_PROXY", "no_proxy"] {
+                        if let Some(existing) = envs[key].as_str() {
+                            envs[key] = json!(format!("{existing},{host}"));
+                        }
+                    }
+                }
+            }
+            let cli = Cli {
+                permission: db.runtime.permission,
+                mcp_servers: &ctx.mcp_servers,
+                model: &self.profile.model,
+                reasoning_effort: &self.profile.reasoning_effort,
+                adapter,
+                home: &native.home,
+                session: native.session.as_deref(),
+                cwd: &ctx.workspace.cwd,
+                credentials: lease.keys(),
+                envs,
+                timeout: limit,
+            };
+            let mut reply = adx.drive(
+                env,
+                cli,
+                &native.prompt,
+                || jobs::control(db, self.id, start.elapsed(), limit),
+                |event| {
+                    match event {
+                        Progress::Ready(sid) => {
+                            native.ready(db, self.sid, &self.input.request_id, sid)?;
+                            ready = true;
+                            self.tool(
+                                db,
+                                adapter,
+                                if native.session.is_some() {
+                                    "resumed"
+                                } else {
+                                    "created"
+                                },
+                            )?;
+                        }
+                        Progress::Sent => self.record(db, EventKind::PromptSent, json!({}))?,
+                        Progress::Poll(can_steer) => {
+                            let text = listener(Interaction::Poll { can_steer });
+                            if can_steer && let Some(v) = &text {
+                                self.record(
+                                    db,
+                                    EventKind::Steering,
+                                    json!({"text":lease.redact(v.clone())?}),
+                                )?;
+                            }
+                            return Ok(text);
+                        }
+                        Progress::Receipt(accepted) => {
+                            self.record(
+                                db,
+                                if accepted {
+                                    EventKind::Accepted
+                                } else {
+                                    EventKind::Deferred
+                                },
+                                json!({}),
+                            )?;
+                            listener(if accepted {
+                                Interaction::Accepted
+                            } else {
+                                Interaction::Deferred
+                            });
+                        }
+                        Progress::Report(text) => {
+                            let safe = lease.redact(text)?;
+                            self.record(db, EventKind::Report, json!({"text":safe}))?;
+                            listener(Interaction::Report(safe));
+                        }
+                        Progress::Text(text) => {
+                            let safe = lease.preview(text)?;
+                            db.lock().map_err(|_| ERR)?.execute(
+                                "UPDATE live SET text=? WHERE run=?",
+                                params![safe, self.id],
+                            )?;
+                        }
+                        Progress::Tool(name) => {
+                            self.tool(db, &name, adapter)?;
+                            self.record(db, EventKind::Tool, json!({"kind":name}))?;
+                        }
+                        Progress::Paused => jobs::acknowledge(db, self.id, true),
+                        Progress::Resumed => jobs::acknowledge(db, self.id, false),
+                    }
+                    Ok(None)
+                },
+            )?;
+            reply.answer = lease.redact(reply.answer.trim().into())?;
+            let checkpoint = native.confirm(reply.session.clone()).ok();
+            lease.home = Some(native.home);
+            if lease.save(&db.runtime.bindings, &self.key, false).is_err() {
+                let _ = self.tool(db, "cleanup", "pending");
+            }
+            let _ = self.tool(db, "idle", adapter);
+            Ok(Outcome::Confirmed(Box::new(reply), checkpoint))
+        };
+        let result = run();
+        jobs::finish(db, self.id);
+        match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("session execution failed: {error}");
+                if acquired && lease::release(&db.runtime.bindings, &self.key).is_err() {
+                    let _ = self.tool(db, "cleanup", "pending");
+                }
+                let reason = if ready {
+                    Error::Unknown
+                } else if error.downcast_ref::<Error>() == Some(&Error::RecoveryRequired) {
+                    Error::RecoveryRequired
+                } else {
+                    Error::Harness
+                };
+                let _ = self.tool(db, "error", &reason.to_string());
+                Outcome::Error(reason)
+            }
+        }
+    }
+
+    fn finish(self, db: &Db, outcome: Outcome) -> SdkResult<MessageResult> {
+        let mut c = db.lock().map_err(|_| ERR)?;
+        let tx = c.transaction().map_err(|_| ERR)?;
+        let (cancel, expired): (bool, bool) = tx
+            .query_row(
+                "SELECT state='cancelling',phase='timed_out' FROM message_results
+             JOIN run_controls USING(run) WHERE run=?",
+                [self.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| ERR)?;
+        let acknowledged = matches!(&outcome,Outcome::Confirmed(reply,_) if reply.cancelled);
+        let result = match outcome {
+            Outcome::Confirmed(reply, checkpoint) => {
+                if let Some(next) = checkpoint {
+                    native::save(&tx, self.sid, &next)?;
+                } else {
+                    events::record(
+                        &tx,
+                        self.sid,
+                        Some(&self.input.request_id),
+                        EventKind::RecoveryRequired,
+                        json!({"reason":"marker_unavailable"}),
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE live SET model=?,input=?,output=? WHERE run=?",
+                    params![
+                        reply.model,
+                        i64::try_from(reply.input).map_err(|_| ERR)?,
+                        i64::try_from(reply.output).map_err(|_| ERR)?,
+                        self.id
+                    ],
+                )
+                .map_err(|_| ERR)?;
+                if reply.cancelled {
+                    Err(if expired {
+                        Error::TimedOut
+                    } else {
+                        Error::Cancelled
+                    })
+                } else {
+                    Ok(ModelOutput {
+                        answer: reply.answer,
+                        model: reply.model,
+                    })
+                }
+            }
+            Outcome::Error(_) if expired => Err(Error::TimedOut),
+            Outcome::Error(e) if cancel && e != Error::Unknown => Err(Error::Cancelled),
+            Outcome::Error(e) => Err(e),
+        };
+        let (state, body) = match &result {
+            Ok(output) => (
+                "done",
+                Some(serde_json::to_string(output).map_err(|_| ERR)?),
+            ),
+            Err(Error::RecoveryRequired) => {
+                events::record(
+                    &tx,
+                    self.sid,
+                    Some(&self.input.request_id),
+                    EventKind::RecoveryRequired,
+                    json!({}),
+                )?;
+                ("failed", Some(RECOVERY.into()))
+            }
+            Err(Error::Unknown) => (
+                "unknown",
+                Some(json!({"reason":"terminal_receipt_missing"}).to_string()),
+            ),
+            Err(Error::TimedOut) => (
+                "timed_out",
+                Some(json!({"cancel_confirmed":acknowledged}).to_string()),
+            ),
+            Err(Error::Cancelled) => (
+                "cancelled",
+                Some(json!({"cancel_confirmed":acknowledged}).to_string()),
+            ),
+            Err(_) => (
+                "failed",
+                Some(json!({"reason":"before_prompt"}).to_string()),
+            ),
+        };
+        tx.execute("UPDATE live SET elapsed=cast((julianday('now')-started)*86400000 as integer),text=? WHERE run=?",params![result.as_ref().map(|o|o.answer.as_str()).unwrap_or_default(),self.id]).map_err(|_|ERR)?;
+        tx.execute(
+            "UPDATE message_results SET state=?,result=? WHERE run=?",
+            params![state, body, self.id],
+        )
+        .map_err(|_| ERR)?;
+        tx.commit().map_err(|_| ERR)?;
+        Ok(MessageResult {
+            session_id: self.sid,
+            request_id: self.input.request_id,
+            message: self.input.message,
+            output: result?,
+        })
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn briefing_and_group_delta_only_once() {
-        let ctx = RunContext {
-            instructions: "onboard".into(),
-            messages: vec![ExternalMessage {
-                id: "1".into(),
-                author: "a".into(),
-                content: "group".into(),
-            }],
-            ..Default::default()
-        };
-        let (first, seen) = prompt(&ctx, &Profile::default(), "hello", &Value::Null);
-        assert!(first.contains("onboard") && first.contains("group"));
-        let (next, _) = prompt(&ctx, &Profile::default(), "more", &json!({"seen":seen}));
-        assert_eq!(next, "more");
-    }
-    use super::*;
-    #[test]
-    fn retry_does_not_call_model_twice() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn.execute("INSERT INTO agents VALUES('writer')", [])
-            .unwrap();
-        conn.execute(
-            "INSERT INTO sessions(id,request,agent) VALUES(1,'s','writer')",
-            [],
-        )
-        .unwrap();
-        let db = Arc::new(Database {
-            conn: Mutex::new(conn),
-            _owner: None,
-            runtime: RuntimeConfig::default(),
-        });
-        let req = |key: &str| RunInput {
-            context: Default::default(),
-            request_id: key.into(),
-            message: "hello".into(),
-        };
-        let key = env_key(&db.lock().unwrap(), 1).unwrap();
-        let original = execute(db.clone(), 1, req("1"), |payload, _| {
-            assert_eq!(payload["session_id"], 1);
-            assert_eq!(payload["env_key"], key);
-            Some((
-                ModelOutput {
-                    answer: "ok".into(),
-                    model: "test".into(),
-                },
-                Some(serde_json::json!({"turn":1})),
-            ))
-        })
-        .unwrap();
-        assert_eq!(
-            execute(db.clone(), 1, req("1"), |_, _| panic!()).unwrap(),
-            original
-        );
-        assert_eq!(
-            execute(db.clone(), 1, req("2"), |payload, _| {
-                assert_eq!(payload["checkpoint"]["turn"], 1);
-                assert_eq!(payload["env_key"], key);
-                None
-            })
-            .unwrap_err(),
-            Error::Harness
-        );
-        assert_eq!(
-            execute(db, 1, req("2"), |_, _| panic!()).unwrap_err(),
-            Error::Harness
-        );
-    }
-}
+#[path = "runtime_tests.rs"]
+mod tests;

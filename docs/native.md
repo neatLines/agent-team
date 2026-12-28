@@ -1,12 +1,12 @@
-# ADX 中的原生 CLI
+# ADX 中的 ACP 执行器
 
-每次收到消息，SDK 通过 ADX Execd 在会话环境内启动所选 CLI。Pi 使用 `pi --print --mode json` 和 `--session`，DSH 使用 `headless --json` 和 `--session-id`。工作目录见[资源挂载](resources.md)。
+每条消息由 SDK 通过 ADX Execd 的 HTTP 接口启动一个 ACP stdio 进程。Codex 使用 codex-acp，DSH 使用 dsh --profile acp，MiniMax Code 使用 mcode acp。SDK 通过 process.send_stdin 发送 JSON-RPC，通过 file.read_chunk 分块读取进程重定向的输出。process.poll 在执行期间计入 ADX 活动。完成后关闭标准输入、清理进程和临时文件，空闲环境仍可自动暂停。
 
-新建原生会话时，Team 将员工身份、群信息、目录和指南路径作为首条用户消息的前缀。指南正文由执行器按需读取。续聊只传本次消息、群聊增量和检索资料。已建立会话的入职信息不会随资料修改自动重发。
+新建原生会话时，Team 将员工身份、群信息、目录和指南路径作为首条用户消息的前缀。指南正文由执行器按需读取。续聊只投递当前收件人的消息，不附带群聊历史。指令未变时不会重复发送。入职信息或目录说明有变化时，下一条主消息带上更新后的指令。
 
-原生 CLI 决定系统提示、工具、上下文压缩和模型路由。SDK 解析 CLI 输出，完整回复一次返回。Pi、DSH 和 MiniMax Code 的用量取自原生事件。
+SDK 调用 initialize 协商能力，再使用 session/new 或 session/resume。没有 resume 时尝试 session/load。调用 session/prompt 期间通过 session/update 接收可见文本和工具事件，忽略思考内容。用量取决于执行器返回的 usage。每个会话同时只运行一个 session/prompt。运行中追加指令使用 Codex 声明的 _session/steering 或 MiniMax Code 的 mcode/session/steer。DSH 由应用排队续聊。
 
-创建或编辑员工时填写「模型 ID」。留空沿用 CLI 的原生选择，切换执行器时清空此项。指定值从下一条消息起传给 CLI，已有会话仍请求原生续接。Pi、Codex 和 MiniMax Code 使用 `--model`。DSH 使用沙箱内自带的 Node 和 yaml 解析原生配置中的 `agent-default-model` 条目，在会话 HOME 生成只覆盖该条目的 `model.yml`，通过第二个 `--patch` 加载。共享配置目录保持不变。仅填写已配置的模型 ID。CLI 未上报模型名时运行页优先展示配置值，再回退到执行器名称。
+员工的模型 ID 留空时沿用原生设置。有指定值时核对会话的 model 配置，必要时通过 session/set_config_option 或 session/set_model 切换。DSH 启动时从挂载配置的 agent-default-model 派生 acp 插件设置。执行器在沙箱内按原有工具权限运行，ACP 请求单次许可时选择 allow_once，没有该选项时取消。
 
 ## 配置目录
 
@@ -16,24 +16,9 @@
 
 | 执行器 | 宿主目录示例 | 文件与权限 |
 | --- | --- | --- |
-| Pi | `/srv/agent-team/resources/external/pi` | 只读。使用 `models.json` 和 `settings.json`。只读挂载时可在 models.json 中配置 apiKey，避免在 auth.json 旁写入锁文件。 |
-| DSH | `/srv/agent-team/resources/external/dsh` | 只读。使用 `cordis.patch.yml` 和 `.credentials.yaml`。headless 配置需加载本地凭据插件。 |
+| DSH | `/srv/agent-team/resources/external/dsh` | 只读。使用 `cordis.patch.yml` 和 `.credentials.yaml`。自定义服务商配置需加载本地凭据插件。 |
 | Codex | `/srv/agent-team/resources/external/codex` | 读写。用专用 `auth.json` 和可选的 `config.toml`。不要共享整个个人 CODEX_HOME。 |
 | MiniMax Code | `/srv/agent-team/resources/external/mcode` | 只读。通过 `--config` 读取 `config.yaml`，会话数据留在各自的 HOME。 |
-
-以下是 Pi 原生配置的最小示例。替换服务地址、模型 ID 和密钥。只在宿主配置目录中保存实际值。
-
-`models.json`
-
-```json
-{"providers":{"example":{"baseUrl":"https://example.com/v1","api":"openai-completions","apiKey":"REPLACE_ME","models":[{"id":"example-model","name":"Example"}]}}}
-```
-
-`settings.json`
-
-```json
-{"defaultProvider":"example","defaultModel":"example-model"}
-```
 
 DSH 的 `cordis.patch.yml` 示例
 
@@ -64,9 +49,9 @@ refs:
   MODEL_KEY: REPLACE_ME
 ```
 
-两个目录可以使用同一个密钥，轮换时各自更新。已有员工的配置目录可在员工表单中更改。自动提炼使用 `TEAM_PI_CONFIG`。开发部署会自动登记 `TEAM_PI_CONFIG`、`TEAM_DSH_CONFIG`、`TEAM_CODEX_CONFIG` 和 `TEAM_MCODE_CONFIG` 指向的外部目录，取值格式为 `external/子目录名`。
+Team 启动时登记 TEAM_CODEX_CONFIG、TEAM_DSH_CONFIG 和 TEAM_MCODE_CONFIG 指向的目录，取值格式为 `external/子目录名`。
 
-Codex 需单独完成订阅登录。使用文件存储时，可在宿主执行以下命令。多个员工可以共用同一份登录，原生会话仍保存在各自的个人目录。共用登录时凭据刷新会影响所有使用者，Team 不协调并发刷新。
+Codex 需单独完成订阅登录。使用文件存储时，可在宿主执行以下命令。多个员工可以共用同一份登录，原生会话由 SDK 分目录保存。共用登录时凭据刷新会影响所有使用者，Team 不协调并发刷新。
 
 ```bash
 dir="${TEAM_HOME:-/srv/agent-team}/resources/external/codex"
@@ -78,11 +63,11 @@ CODEX_HOME="$dir" codex login --device-auth
 
 ## 状态与恢复
 
-每个原生会话在 `/personal/.agents/<执行器>/team-cli-<UUID>` 保存独立 HOME。SDK 记录原生 ID、目录名、提交标识和群消息去重信息。重建 ADX 环境后，同一执行器可从这些文件恢复已提交的会话。目录被删除、提交标识失效或切换执行器时会创建新会话。未挂载可写个人目录的独立调用使用临时 HOME。执行开发部署会清空员工个人目录。
+Team 将 `$TEAM_MOUNT_ROOT/native` 配置为 SDK 的原生状态根。每个会话的当前上下文挂载到 `/agent-state`，CLI 使用 `/agent-state/home` 作为 HOME。旧 HOME 和 SDK 确认标记在挂载范围外。正常回复和已确认的取消均可产生检查点。目录丢失、检查点未确认或更换执行器时，Team 提示核对或显式新建上下文。执行开发部署会清空该状态根。
 
 ## 公共工具镜像
 
-四种执行器都从 `agent-team-common:session` 构建。先在 Linux 构建机上安装与目标架构匹配的 kubectl 和 Helm，执行 `./scripts/build-common.sh`。脚本只把这两个可执行文件和 [Dockerfile](../deploy/Common.Dockerfile) 放进临时构建目录。构建需要访问 Debian 软件源，结束后会在断网容器内运行[工具检查](../scripts/check-tools.sh)。
+三种执行器都从 `agent-team-common:session` 构建。先在 Linux 构建机上安装与目标架构匹配的 kubectl 和 Helm，执行 `./scripts/build-common.sh`。脚本只把这两个可执行文件和 [Dockerfile](../deploy/Common.Dockerfile) 放进临时构建目录。构建需要访问 Debian 软件源，结束后会在断网容器内运行[工具检查](../scripts/check-tools.sh)。
 
 | 任务 | 沙箱内可用的工具 |
 | --- | --- |
@@ -119,9 +104,11 @@ for adapter in codex dsh; do
   docker build -f deploy/Native.Dockerfile --target "$adapter" \
     -t "agent-team-$adapter:session" "$ctx"
 done
+npm ci --prefix deploy/codex-acp --omit=optional --ignore-scripts --no-audit
+docker build --network none -t agent-team-codex:acp deploy/codex-acp
 ```
 
-将镜像发布到 ADX 工作节点可访问的仓库，并在启动 Team 的环境中分别设置 `TEAM_CODEX_IMAGE` 和 `TEAM_DSH_IMAGE` 为发布后的镜像地址。缺少对应镜像时，Team 不会提供该选项。
+发布 `agent-team-codex:acp` 和 `agent-team-dsh:session` 到 ADX 可访问的仓库，对应设置 `TEAM_CODEX_IMAGE` 和 `TEAM_DSH_IMAGE`。Codex ACP 适配器固定版本 2.18.0，使用镜像内已有的 Codex 可执行文件。
 
 ## 验证
 
@@ -141,4 +128,8 @@ docker push "$TEAM_MCODE_IMAGE"
 
 将 `TEAM_MCODE_CONFIG` 设为 `external/mcode`，在对应目录创建原生配置 `config.yaml`。参考[配置模板](../deploy/examples/mcode.config.example.yaml)，将服务地址、密钥、模型 ID 和推理参数替换为服务商实际支持的值。只在仓库外的配置目录保存真实凭据。
 
-在员工表单选择 MiniMax Code，模型 ID 可填 `custom_provider:example/example-model` 或留空使用默认值。SDK 在 ADX 内运行 `mcode exec --permission full --input - --output-format stream-json`，通过 `--session` 续接。CLI 可直接操作沙箱内可写目录。用量取自 `turn.completed`，最终文本取自 `exec.completed`。
+在员工表单选择 MiniMax Code，模型 ID 可填 `custom_provider:example/example-model` 或留空。SDK 在 ADX 内运行 `mcode acp --config /harness-config/config.yaml`。
+
+## DSH 用量
+
+DSH 的 ACP 适配在沙箱内通过 Cordis 插件转发当前会话的 `assistant/message` 用量数字。一次请求的输入是各步未缓存输入、缓存读取与缓存写入之和，输出是各步输出之和。上下文占用量不计入。若原生 ACP 结束消息直接提供用量，优先使用该值。统计只覆盖当前会话，独立子会话不合并。

@@ -6,8 +6,3 @@
 #automation .badge{flex-shrink:0}
 #automation footer{margin-top:8px}
 #automation select{max-width:100%}
-.meeting-card{margin:10px 0;padding:8px;border-radius:12px;background:#f8f9fc;max-width:40em;overflow-wrap:anywhere}
-.meeting-card .task{margin:0;width:100%}
-.meeting-card .handoff,.meeting-card .consult,.meeting-card .delivery{padding:8px;font-size:13px;white-space:pre-wrap}
-.meeting-card .consult{border-left:2px solid #8974e9;background:#f0ecff;margin-top:6px;max-height:156px;overflow:auto}
-.meeting-card .handoff button{padding:2px 6px;color:var(--accent)}
