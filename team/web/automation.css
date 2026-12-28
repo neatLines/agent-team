@@ -1,0 +1,13 @@
+#automation .panel{margin:16px 0}
+#automation article{border-top:1px solid #e8eaf1;padding:14px 0;overflow-wrap:anywhere;line-height:1.65}
+#automation article div{white-space:pre-wrap;margin-top:4px}
+#automation .row{flex-wrap:wrap}
+#automation .row label{flex:1;min-width:130px}
+#automation .badge{flex-shrink:0}
+#automation footer{margin-top:8px}
+#automation select{max-width:100%}
+.meeting-card{margin:10px 0;padding:8px;border-radius:12px;background:#f8f9fc;max-width:40em;overflow-wrap:anywhere}
+.meeting-card .task{margin:0;width:100%}
+.meeting-card .handoff,.meeting-card .consult,.meeting-card .delivery{padding:8px;font-size:13px;white-space:pre-wrap}
+.meeting-card .consult{border-left:2px solid #8974e9;background:#f0ecff;margin-top:6px;max-height:156px;overflow:auto}
+.meeting-card .handoff button{padding:2px 6px;color:var(--accent)}

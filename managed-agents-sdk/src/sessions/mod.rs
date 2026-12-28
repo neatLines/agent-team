@@ -1,0 +1,474 @@
+//! Persistent agents, sessions, execution controls and ADX environment bindings.
+use std::{collections::BTreeMap, path::PathBuf};
+
+/// Execution settings provided once by the host application.
+/// Use a dedicated binding directory per session database.
+#[derive(Clone, Debug)]
+pub struct RuntimeConfig {
+    pub images: BTreeMap<String, String>,
+    pub bindings: PathBuf,
+    pub idle_seconds: u64,
+    pub pause_ttl_seconds: u64,
+    pub timeout_seconds: Option<u64>,
+    pub proxy: Option<String>,
+}
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            images: BTreeMap::new(),
+            bindings: ".agent-env".into(),
+            idle_seconds: 180,
+            pause_ttl_seconds: 86400,
+            timeout_seconds: None,
+            proxy: None,
+        }
+    }
+}
+mod lease;
+pub use lease::release_all;
+mod live;
+mod profiles;
+mod runtime;
+pub use profiles::Profile;
+pub fn valid_model(m: &str) -> bool {
+    m.len() <= 192
+        && !m.starts_with("-")
+        && m.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:@+".contains(&b))
+}
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+mod jobs;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Agent {
+    pub id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionInput {
+    pub request_id: String,
+    pub agent_id: String,
+}
+mod session;
+pub use session::{CommandOutput, Message, Session, SessionConfig};
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RunInput {
+    #[serde(default)]
+    pub context: RunContext,
+    pub request_id: String,
+    pub message: String,
+}
+pub use crate::{Mount, WorkspaceSpec};
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+struct RunContext {
+    pub workspace: WorkspaceSpec,
+    pub instructions: String,
+    pub memory: Vec<String>,
+    pub messages: Vec<ExternalMessage>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExternalMessage {
+    pub id: String,
+    pub author: String,
+    pub content: String,
+}
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct ModelOutput {
+    pub answer: String,
+    pub model: String,
+}
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct Event {
+    pub session_id: i64,
+    pub thread_id: String,
+    pub request_id: String,
+    pub message: String,
+    pub output: ModelOutput,
+}
+#[derive(Debug, Serialize, Deserialize, Default)]
+pub struct Activity {
+    #[serde(default)]
+    pub tools: Vec<serde_json::Value>,
+    pub status: String,
+    pub text: String,
+    pub model: String,
+    pub input: i64,
+    pub output: i64,
+    pub elapsed_ms: i64,
+    pub agent: String,
+    pub session: i64,
+    pub request: String,
+    pub started: i64,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Error {
+    Invalid,
+    Conflict,
+    NotFound,
+    Forbidden,
+    Unsupported,
+    Harness,
+    Unavailable,
+    Internal,
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "invalid input",
+            Self::Conflict => "conflicting request",
+            Self::NotFound => "not found",
+            Self::Forbidden => "operation not permitted",
+            Self::Unsupported => "unsupported operation",
+            Self::Harness => "adapter failed",
+            Self::Unavailable => "execution unavailable",
+            Self::Internal => "internal session failure",
+        })
+    }
+}
+impl std::error::Error for Error {}
+pub type SdkResult<T> = Result<T, Error>;
+
+type Db = Arc<Database>;
+struct Database {
+    runtime: RuntimeConfig,
+    conn: Mutex<Connection>,
+    // Retain the process lock until all background tasks release the database.
+    _owner: Option<File>,
+}
+impl Database {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Connection>> {
+        self.conn.lock()
+    }
+}
+#[derive(Clone)]
+pub struct Client {
+    db: Db,
+}
+const ERR: Error = Error::Internal;
+const SCHEMA:&str="PRAGMA foreign_keys=ON;
+ CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY NOT NULL);
+ CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY AUTOINCREMENT, request TEXT UNIQUE NOT NULL,agent TEXT NOT NULL REFERENCES agents(id),config TEXT NOT NULL DEFAULT '{}',env_key TEXT NOT NULL UNIQUE DEFAULT(lower(hex(randomblob(16)))));
+ CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT,sid INTEGER REFERENCES sessions(id),request TEXT,message TEXT,UNIQUE(sid,request));
+ CREATE TABLE IF NOT EXISTS live(run INTEGER PRIMARY KEY REFERENCES runs(id),started REAL DEFAULT (julianday('now')),elapsed INTEGER,text TEXT DEFAULT '',model TEXT DEFAULT '',input INTEGER DEFAULT 0,output INTEGER DEFAULT 0,cost REAL,tools TEXT DEFAULT '[]');
+ CREATE TABLE IF NOT EXISTS profiles(agent TEXT PRIMARY KEY REFERENCES agents(id),body TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS archives(sid INTEGER PRIMARY KEY REFERENCES sessions(id));
+ CREATE TABLE IF NOT EXISTS run_context(run INTEGER PRIMARY KEY REFERENCES runs(id),body TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS checkpoints(sid INTEGER PRIMARY KEY REFERENCES sessions(id),body TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS message_results(run INTEGER PRIMARY KEY REFERENCES runs(id),state TEXT NOT NULL,result TEXT);";
+fn init(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA)?;
+
+    jobs::init(conn)?;
+    conn.execute("UPDATE live SET elapsed=cast((julianday('now')-started)*86400000 as integer) WHERE elapsed IS NULL",[])?;
+    conn.execute(
+        "UPDATE message_results SET state='unknown' WHERE state IN ('pending','cancelling')",
+        [],
+    )?;
+    Ok(())
+}
+fn agent(conn: &Connection, id: &str) -> Result<Agent, Error> {
+    conn.query_row("SELECT id FROM agents WHERE id=?", [id], |r| {
+        Ok(Agent { id: r.get(0)? })
+    })
+    .optional()
+    .map_err(|_| ERR)?
+    .ok_or(Error::NotFound)
+}
+
+impl Client {
+    /// Open a persistent database. A second owner fails before any recovery writes.
+    pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        Self::open_with_config(path, RuntimeConfig::default())
+    }
+    /// Open an exclusive session store with the application's runtime configuration.
+    pub fn open_with_config(
+        path: impl AsRef<Path>,
+        runtime: RuntimeConfig,
+    ) -> std::io::Result<Self> {
+        let path = path.as_ref();
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .open(path.with_added_extension("lock"))?;
+        lock.try_lock().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "session database already in use",
+            )
+        })?;
+        let conn = Connection::open(path).map_err(std::io::Error::other)?;
+        Self::from_connection(conn, Some(lock), runtime).map_err(std::io::Error::other)
+    }
+    pub fn in_memory() -> rusqlite::Result<Self> {
+        Self::from_connection(
+            Connection::open_in_memory()?,
+            None,
+            RuntimeConfig::default(),
+        )
+    }
+    fn from_connection(
+        conn: Connection,
+        owner: Option<File>,
+        runtime: RuntimeConfig,
+    ) -> rusqlite::Result<Self> {
+        init(&conn)?;
+        Ok(Self {
+            db: Arc::new(Database {
+                conn: Mutex::new(conn),
+                _owner: owner,
+                runtime,
+            }),
+        })
+    }
+    pub async fn agent(&self, id: &str) -> SdkResult<Agent> {
+        let conn = self.db.lock().map_err(|_| ERR)?;
+        agent(&conn, id)
+    }
+    pub fn session_env(&self, id: i64) -> SdkResult<String> {
+        let conn = self.db.lock().map_err(|_| ERR)?;
+        env_key(&conn, id)
+    }
+    pub async fn register(&self, input: &Agent) -> SdkResult<Agent> {
+        if input.id.is_empty()
+            || input.id.len() > 64
+            || !input
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(Error::Invalid);
+        }
+        let conn = self.db.lock().map_err(|_| ERR)?;
+        conn.execute(
+            "INSERT INTO agents(id) VALUES(?) ON CONFLICT(id) DO NOTHING",
+            params![input.id],
+        )
+        .map_err(|_| ERR)?;
+        Ok(input.clone())
+    }
+
+    pub async fn session(&self, input: &SessionInput) -> SdkResult<Session> {
+        if input.agent_id.trim().is_empty() || input.request_id.trim().is_empty() {
+            return Err(Error::Invalid);
+        }
+        let conn = self.db.lock().map_err(|_| ERR)?;
+        let agent = agent(&conn, &input.agent_id)?;
+        let id=conn.query_row(
+ "INSERT INTO sessions(request,agent) VALUES(?,?) ON CONFLICT(request) DO UPDATE SET request=excluded.request WHERE agent=excluded.agent RETURNING id",
+ params![input.request_id,input.agent_id],|r|r.get(0)).optional().map_err(|_|ERR)?.ok_or(Error::Conflict)?;
+        Ok(Session {
+            id,
+            agent,
+            client: self.clone(),
+        })
+    }
+
+    async fn run_owned(&self, id: i64, input: RunInput) -> SdkResult<Event> {
+        let db = self.db.clone();
+        if input.message.trim().is_empty() || input.request_id.trim().is_empty() {
+            return Err(Error::Invalid);
+        }
+        runtime::run(db, id, input).await
+    }
+
+    async fn events(&self, id: i64, after: i64) -> SdkResult<Vec<Event>> {
+        let conn = self.db.lock().map_err(|_| ERR)?;
+        conn.query_row("SELECT 1 FROM sessions WHERE id=?", [id], |_| Ok(()))
+            .optional()
+            .map_err(|_| ERR)?
+            .ok_or(Error::NotFound)?;
+
+        let mut stmt = conn
+        .prepare("SELECT r.request,r.message,p.result FROM runs r JOIN message_results p ON r.id=p.run WHERE r.sid=? AND r.id>? AND p.state='done' ORDER BY r.id LIMIT 100")
+        .map_err(|_| ERR)?;
+        let rows = stmt
+            .query_map([id, after], |r| {
+                let out = serde_json::from_str(&r.get::<_, String>(2)?)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                Ok(event(id, r.get(0)?, r.get(1)?, out))
+            })
+            .map_err(|_| ERR)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| ERR)
+    }
+}
+fn env_key(c: &Connection, id: i64) -> SdkResult<String> {
+    c.query_row("SELECT env_key FROM sessions WHERE id=?", [id], |r| {
+        r.get(0)
+    })
+    .optional()
+    .map_err(|_| ERR)?
+    .ok_or(Error::NotFound)
+}
+fn event(session_id: i64, request_id: String, message: String, output: ModelOutput) -> Event {
+    Event {
+        session_id,
+        request_id,
+        thread_id: "main".into(),
+        message,
+        output,
+    }
+}
+
+#[cfg(test)]
+mod integration {
+    use super::*;
+    fn fixture() -> Client {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        // Seed confirmed Pi results so replay tests never contact the provider.
+        conn.execute_batch(r#"INSERT INTO agents VALUES('a'),('max');
+            INSERT INTO sessions(id,request,agent) VALUES(1,'s','a'),(2,'task1','max');
+            INSERT INTO runs VALUES(1,1,'r','test'),(2,1,'next','changed'),(3,2,'r','one');
+            INSERT INTO message_results SELECT id,'done','{"answer":"ok","model":"fixture"}' FROM runs;"#).unwrap();
+        Client::from_connection(conn, None, RuntimeConfig::default()).unwrap()
+    }
+    #[tokio::test]
+    async fn replay_and_conflict() {
+        let client = fixture();
+        for id in ["a", "b"] {
+            client.register(&Agent { id: id.into() }).await.unwrap();
+        }
+        let mut spec = SessionInput {
+            agent_id: "a".into(),
+            request_id: "s".into(),
+        };
+        let id = client.session(&spec).await.unwrap().id;
+        assert_eq!(client.session(&spec).await.unwrap().id, id);
+        spec.agent_id = "b".into();
+        assert_eq!(client.session(&spec).await.unwrap_err(), Error::Conflict);
+        let session = client.get_session(id).unwrap();
+        let mut input = Message::new("r", "test");
+        let first = session.send(&input).await.unwrap();
+        assert_eq!(session.send(&input).await.unwrap(), first);
+        input.text = "changed".into();
+        assert_eq!(session.send(&input).await.unwrap_err(), Error::Conflict);
+        input.request_id = "next".into();
+        let next = session.send(&input).await.unwrap();
+        assert_eq!(
+            session.events_after(Some(&first.request_id)).await.unwrap(),
+            vec![next]
+        );
+    }
+    #[tokio::test]
+    async fn immutable_agents_and_separate_histories() {
+        let c = fixture();
+        assert_eq!(
+            c.register(&Agent {
+                id: "bad id".into(),
+            })
+            .await
+            .unwrap_err(),
+            Error::Invalid
+        );
+        let mut spec = SessionInput {
+            agent_id: "unknown".into(),
+            request_id: "task1".into(),
+        };
+        assert_eq!(c.session(&spec).await.unwrap_err(), Error::NotFound);
+        spec.agent_id = "max".into();
+        let mut a = Agent { id: "max".into() };
+        assert_eq!(c.register(&a).await.unwrap(), a);
+        assert_eq!(c.register(&a).await.unwrap(), a);
+        let first = c.session(&spec).await.unwrap();
+        assert_eq!(c.agent("max").await.unwrap(), first.agent);
+        assert_eq!(c.session(&spec).await.unwrap().id, first.id);
+        spec.request_id = "task2".into();
+        let second = c.session(&spec).await.unwrap();
+        a.id = "worker".into();
+        c.register(&a).await.unwrap();
+        spec.agent_id = a.id.clone();
+        spec.request_id = "task3".into();
+        assert_eq!(c.session(&spec).await.unwrap().agent, a);
+        assert_ne!(first.id, second.id);
+        first.send(&Message::new("r", "one")).await.unwrap();
+        assert!(second.events().await.unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sqlite_owner_is_exclusive_and_session_keys_survive_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "embedded-sdk-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("agents.db");
+        let c = Client::open(&path).unwrap();
+        c.db.lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO agents VALUES('leo');
+             INSERT INTO sessions(id,request,agent) VALUES(1,'topic','leo')",
+            )
+            .unwrap();
+        let stored: String =
+            c.db.lock()
+                .unwrap()
+                .query_row("SELECT env_key FROM sessions WHERE id=1", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+        assert_eq!(stored, c.session_env(1).unwrap());
+        let key = c.session_env(1).unwrap();
+        assert_eq!(key.len(), 32);
+        assert!(
+            key.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        let other = c.clone();
+        drop(c);
+        assert!(Client::open(&path).is_err());
+        drop(other);
+        let c = Client::open(&path).unwrap();
+        assert_eq!(key, c.session_env(1).unwrap());
+        let child = c
+            .session(&SessionInput {
+                agent_id: "leo".into(),
+                request_id: "branch".into(),
+            })
+            .await
+            .unwrap();
+        assert_ne!(key, c.session_env(child.id).unwrap());
+        c.archive(1).await.unwrap();
+        c.delete_session(1).await.unwrap();
+        assert_eq!(c.session_env(1), Err(Error::NotFound));
+        drop(c);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_added_extension("lock")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn builtin_adapters_are_configurable() {
+        let c = Client::in_memory().unwrap();
+        c.register(&Agent { id: "dev".into() }).await.unwrap();
+        for adapter in ["pi", "dsh", "codex", "mcode"] {
+            let p = Profile {
+                adapter: Some(adapter.into()),
+                ..Default::default()
+            };
+            c.configure("dev", &p).await.unwrap();
+            assert_eq!(c.profile("dev").await.unwrap(), p);
+        }
+    }
+}

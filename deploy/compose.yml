@@ -1,0 +1,13 @@
+name: agent-team-services
+services:
+  storage:
+    container_name: agent-team-s3
+    image: agent-team-seaweed:4.59
+    volumes:
+      - ${HOME}/.config/agent-team/services/s3.json:/config/s3.json:ro
+      - objects:/data
+    ports:
+      - "127.0.0.1:19000:8333"
+    restart: unless-stopped
+volumes:
+  objects:

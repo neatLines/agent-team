@@ -1,0 +1,208 @@
+//! Async managed sessions and a lower-level blocking ADX client.
+mod cli;
+pub mod sessions;
+use base64::{Engine, engine::general_purpose::STANDARD};
+pub use cli::*;
+use reqwest::{Method, blocking::Client};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{env, time::Duration};
+use uuid::Uuid;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const API: &str = "/api/environment/v1/environments";
+/// A host directory bound into the ADX environment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Mount {
+    pub source: String,
+    pub target: String,
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkspaceSpec {
+    pub cwd: String,
+    pub mounts: Vec<Mount>,
+}
+impl Default for WorkspaceSpec {
+    fn default() -> Self {
+        Self {
+            cwd: "/tmp".into(),
+            mounts: Vec::new(),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Environment {
+    pub id: String,
+    #[serde(rename = "creationGeneration", default)]
+    pub generation: Value,
+}
+pub struct Adx {
+    client: Client,
+    origin: String,
+    token: String,
+}
+impl Adx {
+    pub fn from_env() -> Result<Self> {
+        let host = env::var("ADX_SERVER_ADDRESS")?;
+        let local = env::var("ADX_TLS").as_deref() == Ok("0");
+        let token = env::var("ADX_TOKEN")?;
+        if token.is_empty()
+            || host.is_empty()
+            || !host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-:".contains(&c))
+            || local && !host.starts_with("127.0.0.1:")
+        {
+            return Err("invalid ADX configuration".into());
+        }
+        let scheme = if local { "http" } else { "https" };
+        Ok(Self {
+            client: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(5))
+                .build()?,
+            origin: format!("{scheme}://{host}"),
+            token,
+        })
+    }
+    fn request(&self, m: Method, path: &str, body: Value, seconds: u64) -> Result<Value> {
+        let mut r = self
+            .client
+            .request(m.clone(), format!("{}{path}", self.origin))
+            .header("X-Auth", &self.token)
+            .header("X-Request-Id", Uuid::new_v4().to_string())
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(seconds));
+        if path.starts_with("/direct/") {
+            r = r.bearer_auth(&self.token)
+        }
+        if !body.is_null() {
+            r = r.json(&body)
+        }
+        let res = r.send()?;
+        if res.status() == 404 && m != Method::POST {
+            return Ok(Value::Null);
+        }
+        if !res.status().is_success() {
+            return Err(format!("ADX HTTP {}", res.status()).into());
+        }
+        if m == Method::DELETE {
+            return Ok(Value::Null);
+        }
+        let v: Value = res.json()?;
+        if !v["error"].is_null() || !v["error_code"].is_null() {
+            return Err("ADX action failed".into());
+        }
+        if !path.starts_with("/direct/")
+            && let Some(s) = v["data"].as_str()
+        {
+            return Ok(serde_json::from_slice(&STANDARD.decode(s)?)?);
+        }
+        Ok(v)
+    }
+    pub fn create(
+        &self,
+        image: &str,
+        workspace: &WorkspaceSpec,
+        idle: u64,
+        ttl: u64,
+    ) -> Result<Environment> {
+        let mut mounts = vec![];
+        for (i, m) in workspace.mounts.iter().enumerate() {
+            let absolute = |s: &str| {
+                s.starts_with('/')
+                    && !s.contains('\0')
+                    && s[1..].split('/').all(|p| !matches!(p, "" | "." | ".."))
+            };
+            if !absolute(&m.source)
+                || !absolute(&m.target)
+                || workspace.mounts[..i].iter().any(|a| {
+                    a.target == m.target
+                        || a.target.starts_with(&format!("{}/", m.target))
+                        || m.target.starts_with(&format!("{}/", a.target))
+                })
+            {
+                return Err("invalid mount".into());
+            }
+            mounts.push(json!({"type":"bind","host_path":m.source,"target":m.target,"options":[if m.readonly{"ro"}else{"rw"}]}));
+        }
+        if workspace.cwd != "/tmp" && !workspace.mounts.iter().any(|m| m.target == workspace.cwd) {
+            return Err("invalid cwd".into());
+        }
+        let v=self.request(Method::POST,API,json!({"name":format!("session-{}",Uuid::new_v4()),"namespace":"default","rootfs":{"type":"image","imageurl":image},"inheritEntrypoint":false,"cpu":1000,"memory":1024,"failover":false,"processUser":{"uid":1000,"gid":1000},"mounts":mounts,"idleTimeoutSeconds":idle,"idleAction":"pause","pauseOptions":{"storage":"local","retention":{"kind":"ttl","ttlSeconds":ttl}},"createTimeoutSeconds":120,"initCallTimeoutSeconds":30}),130)?;
+        if v["status"] != "running" {
+            return Err("environment unavailable".into());
+        }
+        Ok(Environment {
+            id: v["environmentId"].as_str().ok_or("missing id")?.into(),
+            generation: v["creationGeneration"].clone(),
+        })
+    }
+    pub fn exists(&self, e: &Environment) -> Result<bool> {
+        let v = self.request(
+            Method::GET,
+            &format!("/api/instances?instance_id={}", e.id()?),
+            Value::Null,
+            10,
+        )?;
+        if v.is_null() || v.as_array().is_some_and(Vec::is_empty) {
+            return Ok(false);
+        }
+        if v[0]["id"] != e.id
+            || (!e.generation.is_null() && v[0]["creation_generation"] != e.generation)
+        {
+            return Err("environment mismatch".into());
+        }
+        Ok(v[0]["status"] != "deleted")
+    }
+    pub fn release(&self, e: &Environment) -> Result<()> {
+        if self.exists(e)? {
+            self.request(
+                Method::DELETE,
+                &format!("{API}/{}", e.id()?),
+                Value::Null,
+                15,
+            )?;
+        }
+        Ok(())
+    }
+    fn invoke(&self, e: &Environment, action: &str, args: Value, timeout: u64) -> Result<Value> {
+        let route = e.id()?.replace('@', "-at-").replace(['.', '_'], "-");
+        self.request(
+            Method::POST,
+            &format!("/direct/{route}/invoke"),
+            json!({"action":action,"args":args,"requestId":Uuid::new_v4().to_string()}),
+            timeout,
+        )
+        .map_err(|err| format!("{action}: {err}").into())
+    }
+    pub fn exec(&self, e: &Environment, cwd: &str, cmd: &str, envs: &Value) -> Result<Value> {
+        self.invoke(
+            e,
+            "process.exec",
+            json!({"cmd":cmd,"cwd":cwd,"timeout":15,"envs":envs}),
+            320,
+        )
+    }
+    pub fn check(&self, e: &Environment, cmd: &str) -> Result<()> {
+        if self.exec(e, "/tmp", cmd, &json!({}))?["exit_code"] != 0 {
+            return Err("guest command failed".into());
+        }
+        Ok(())
+    }
+}
+impl Environment {
+    fn id(&self) -> Result<&str> {
+        if self.id.trim_matches('.').is_empty()
+            || !self
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"@.-_".contains(&c))
+        {
+            return Err("invalid id".into());
+        }
+        Ok(&self.id)
+    }
+}

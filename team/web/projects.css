@@ -1,0 +1,19 @@
+.resourceCards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:14px;margin:20px 0}
+.projects .resourceCard{margin:0;padding:17px;min-width:0;display:flex;flex-direction:column}
+.resourceCard>small{color:var(--accent);display:flex;gap:7px;align-items:center}
+.resourceCard h2{margin:10px 0 4px}
+.resourceCard dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:13px}
+.resourceCard dt{color:var(--sub)}
+.resourceCard dd{margin:0;overflow-wrap:anywhere}
+.resourceCard code{color:var(--accent)}
+.resourceCard footer{margin-top:auto;flex-wrap:wrap}
+.projects button{flex:none}
+.projects .between{gap:10px;flex-wrap:wrap}
+.resourcePicker{margin:16px 0;border:1px solid var(--line);border-radius:11px;padding:12px}
+.resourcePicker summary{cursor:pointer;font-weight:600;color:var(--accent)}
+.resourcePicker p{font-size:12px;margin:9px 0 0}
+.resourceChoices{overflow:auto;max-height:230px}
+.resourceChoices label{display:grid;align-items:center;grid-template-columns:minmax(0,1fr) 124px;gap:10px;margin:4px 0 0}
+.resourceChoices label span{overflow-wrap:anywhere}
+.resourceChoices small{display:block;font-weight:400}
+.resourceChoices select{padding:8px}

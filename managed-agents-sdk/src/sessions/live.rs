@@ -1,0 +1,147 @@
+use super::*;
+use std::time::Duration;
+use tokio::sync::mpsc;
+pub(crate) fn activity(db: &Connection, id: Option<i64>) -> Result<Vec<Activity>, Error> {
+    let mut stmt = db
+        .prepare(
+            "SELECT r.request,
+            CASE
+                WHEN c.phase='timed_out' AND p.state='unknown' THEN 'timed_out'
+                WHEN p.state='pending' AND c.phase IN ('pausing','paused','resuming') THEN c.phase
+                ELSE p.state
+            END,
+            l.text,l.model,l.input,l.output,
+            coalesce(l.elapsed,cast((julianday('now')-l.started)*86400000 as integer)),
+            s.agent,s.id,cast((l.started-2440587.5)*86400 as integer),l.cost,l.tools
+         FROM live l
+         LEFT JOIN run_controls c ON l.run=c.run
+         JOIN runs r ON r.id=l.run
+         JOIN sessions s ON s.id=r.sid
+         JOIN message_results p ON p.run=l.run
+         WHERE ?1 IS NULL OR r.id=?1
+         ORDER BY r.id DESC LIMIT 100",
+        )
+        .map_err(|_| ERR)?;
+    stmt.query_map([id], |r| {
+        Ok(Activity {
+            status: r.get(1)?,
+            text: r.get(2)?,
+            model: r.get(3)?,
+            input: r.get(4)?,
+            output: r.get(5)?,
+            elapsed_ms: r.get(6)?,
+            agent: r.get(7)?,
+            session: r.get(8)?,
+            request: r.get(0)?,
+            started: r.get(9)?,
+            cost_usd: r.get(10)?,
+            tools: serde_json::from_str(&r.get::<_, String>(11)?)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        })
+    })
+    .map_err(|_| ERR)?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .map_err(|_| ERR)
+}
+pub(super) fn idle(db: &Connection, id: i64) -> Result<Agent, Error> {
+    let name: String = db
+        .query_row("SELECT agent FROM sessions WHERE id=?", [id], |r| r.get(0))
+        .optional()
+        .map_err(|_| ERR)?
+        .ok_or(Error::NotFound)?;
+    let busy:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runs r JOIN message_results p ON r.id=p.run WHERE sid=? AND state IN ('pending','cancelling'))",[id],|r|r.get(0)).map_err(|_|ERR)?;
+    if busy {
+        return Err(Error::Conflict);
+    }
+    agent(db, &name)
+}
+
+impl Client {
+    pub async fn activity(&self) -> SdkResult<Vec<Activity>> {
+        let conn = self.db.lock().map_err(|_| ERR)?;
+        activity(&conn, None)
+    }
+    pub(super) async fn run_status(&self, id: i64) -> SdkResult<Activity> {
+        let conn = self.db.lock().map_err(|_| ERR)?;
+        activity(&conn, Some(id))?.pop().ok_or(Error::NotFound)
+    }
+    /// Receive snapshots until the run ends, the session is deleted or the receiver is dropped.
+    pub(super) async fn watch(&self, id: i64) -> SdkResult<mpsc::Receiver<Activity>> {
+        let mut row = self.run_status(id).await?;
+        let (tx, rx) = mpsc::channel(8);
+        let sdk = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let done = !matches!(
+                    row.status.as_str(),
+                    "pending" | "cancelling" | "paused" | "pausing" | "resuming"
+                );
+                if tx.send(row).await.is_err() || done {
+                    break;
+                }
+                tokio::select! {
+                _=tx.closed()=>break,
+                _=tokio::time::sleep(Duration::from_millis(180))=>{}
+                }
+                let Ok(next) = sdk.run_status(id).await else {
+                    break;
+                };
+                row = next;
+            }
+        });
+        Ok(rx)
+    }
+    pub(super) async fn cancel(&self, id: i64) -> SdkResult<()> {
+        let conn = self.db.lock().map_err(|_| ERR)?;
+        if conn
+            .execute(
+                "UPDATE message_results SET state='cancelling' WHERE run=? AND state='pending'",
+                [id],
+            )
+            .map_err(|_| ERR)?
+            == 0
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Mark the session inactive before releasing its ADX lease. If cleanup fails,
+    /// replaying archive is safe and keeps the session closed to new runs.
+    pub async fn archive(&self, id: i64) -> SdkResult<()> {
+        let key = {
+            let c = self.db.lock().map_err(|_| ERR)?;
+            idle(&c, id)?;
+            c.execute("INSERT OR IGNORE INTO archives VALUES(?)", [id])
+                .map_err(|_| ERR)?;
+            env_key(&c, id)?
+        };
+        let root = self.db.runtime.bindings.clone();
+        tokio::task::spawn_blocking(move || lease::release(&root, &key).map_err(|_| Error::Harness))
+            .await
+            .map_err(|_| ERR)?
+    }
+
+    pub async fn delete_session(&self, id: i64) -> SdkResult<()> {
+        self.archive(id).await?;
+
+        let mut c = self.db.lock().map_err(|_| ERR)?;
+        let tx = c.transaction().map_err(|_| ERR)?;
+        idle(&tx, id)?;
+        for table in ["run_context", "live", "message_results"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE run IN (SELECT id FROM runs WHERE sid=?)"),
+                [id],
+            )
+            .map_err(|_| ERR)?;
+        }
+        for table in ["checkpoints", "archives", "runs"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE sid=?"), [id])
+                .map_err(|_| ERR)?;
+        }
+        tx.execute("DELETE FROM sessions WHERE id=?", [id])
+            .map_err(|_| ERR)?;
+        tx.commit().map_err(|_| ERR)?;
+        Ok(())
+    }
+}
