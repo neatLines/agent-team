@@ -77,6 +77,7 @@ Team 将 `$TEAM_MOUNT_ROOT/native` 配置为 SDK 的原生状态根。每个会�
 | --- | --- |
 | 获取代码和文件 | Git、SSH、SCP、rsync、curl、wget |
 | 排查问题和编写脚本 | jq、ripgrep、Python 3、venv、PyYAML、Node.js、npm、Make |
+| 处理[聊天附件](../team/README.md#上传附件) | openpyxl 读写 XLSX、python-docx 读写 DOCX、pdftotext 提取 PDF 文字 |
 | 操作已授权的测试环境 | kubectl、Helm |
 
 镜像不包含 kubeconfig。若通过技能挂载测试环境，命令应引用 `/skills/<目录名>/kubeconfig.yaml`，并显式指定测试上下文和命名空间。可先执行 `kubectl --kubeconfig <文件路径> config get-contexts` 离线核对配置。此检查不验证集群连通性或实际权限。

@@ -151,13 +151,19 @@ header h2{font-size:16px}
 .chips button{font-size:12px}
 }
 nav{overflow:auto}
-.attachments{justify-content:space-between;flex-wrap:wrap;margin:0 0 6px}
+.attachments{flex-wrap:wrap;margin:0 0 6px}
+.attachments small{font-size:12px}
+#file-list{display:flex;gap:6px;flex-wrap:wrap;max-height:100px;overflow:auto}
+#file-list:not(:empty){margin-bottom:8px}
+.file-item{display:inline-flex;align-items:center;max-width:100%;padding-left:9px;font-size:12px;border-radius:8px;background:var(--soft);color:var(--accent)}
+.file-item span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.file-item .square{flex:none;width:28px;height:28px}
+.file-item svg{width:14px;height:14px}
 label.inline{display:flex;align-items:center;gap:5px;margin:0;font-size:12px;white-space:nowrap}
-.inline input[type=file]{width:145px;border:0;padding:3px;font-size:12px}
 .inline input[type=checkbox]{width:auto}
 .run{margin:14px 0;overflow-wrap:anywhere}
 .run>div:last-child{white-space:pre-wrap;max-height:180px;overflow:auto;margin-top:10px}
-@media(max-width:760px){nav button{min-width:0;flex:1;padding:4px 0;font-size:11px}.composer .row{gap:3px}.attachments{gap:6px}.inline input[type=file]{width:116px}}
+@media(max-width:760px){nav button{min-width:0;flex:1;padding:4px 0;font-size:11px}.composer .row{gap:3px}.attachments{gap:6px}}
 .trace{white-space:pre-wrap;font:12px/1.65 monospace;color:var(--sub);max-height:230px;overflow:auto}
 .receipt{font-size:12px;text-align:center;color:var(--sub);margin:4px 0 14px}
 .turn-reports{font-size:13px;color:var(--sub);border-left:2px solid #cec8f6;margin:9px 0 12px;padding-left:12px}

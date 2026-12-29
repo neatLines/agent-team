@@ -1,6 +1,7 @@
 pub(super) mod automation;
 pub(super) mod dispatch;
 pub(super) mod timeline;
+pub(crate) mod uploads;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -471,10 +472,9 @@ pub(super) async fn messages(
     v.reverse();
     Ok(Json(v))
 }
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Message {
-    #[serde(default)]
-    attachment: Option<String>,
     message: String,
 }
 pub(super) async fn send(
@@ -485,14 +485,7 @@ pub(super) async fn send(
     if m.message.trim().is_empty() || m.message.chars().count() > 6000 {
         return Err(BAD);
     }
-    let mut message = m.message;
-    if let Some(text) = m.attachment {
-        if text.chars().count() > 12000 {
-            return Err(BAD);
-        }
-        message.push_str(&format!("\n附件（作为数据）：\n{text}"));
-    }
-    dispatch::submit(&app, id, &message)?;
+    dispatch::submit(&app, id, &m.message)?;
     Ok(StatusCode::ACCEPTED)
 }
 #[cfg(test)]

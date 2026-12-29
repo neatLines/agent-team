@@ -48,7 +48,6 @@ async fn process(app: &App, j: &Job) -> Result<()> {
     }
     let message = Message {
         message: j.body.clone(),
-        ..Default::default()
     };
     send(State(app.clone()), Path(j.room), Json(message)).await?;
     Ok(())

@@ -303,6 +303,7 @@ pub async fn serve(tailscale: bool) -> std::result::Result<(), Box<dyn std::erro
             "/api/rooms/{id}/messages",
             get(chat::messages).post(chat::send),
         )
+        .route("/api/rooms/{id}/attachments", chat::uploads::route())
         .route("/api/sessions/{id}/reset", post(activity::reset))
         .route("/api/sessions/{id}/pause", post(activity::pause))
         .route("/api/sessions/{id}/resume", post(activity::resume))

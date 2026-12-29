@@ -53,7 +53,7 @@ function avatar(id,n=44){
 }
 const tabs={chat:'消息',staff:'员工',tasks:'任务',projects:'资源',note:'记忆',automation:'自动化',activity:'运行'}
 const names={todo:'待处理',running:'进行中',blocked:'有阻塞',done:'已完成'}
-let db,boardId=0,tab='chat',rid=Number(localStorage.getItem('room')),turns=[],more=false,side=innerWidth>1100,archive=false,opened=false,filter='',drafts={},busy=false,timer,seq=0,historySeq=0
+let db,boardId=0,tab='chat',rid=Number(localStorage.getItem('room')),turns=[],more=false,side=innerWidth>1100,archive=false,opened=false,filter='',drafts={},fileDrafts={},busy=false,timer,seq=0,historySeq=0
 const room=()=>db.rooms.find(x=>x.id===rid)
 const harnessLabel=k=>({codex:'Codex',dsh:'DSH',mcode:'MiniMax Code'})[k]||k
 const user=id=>esc(db.staff[id]?.name||id)
@@ -67,7 +67,10 @@ function notify(msg){
  clearTimeout(timer);timer=setTimeout(()=>$('#notice').hidden=true,3200)
 }
 async function api(path,body){
- const res=await fetch('/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})
+ const options=body instanceof FormData?{method:'POST',body}:body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{}
+ const res=await fetch('/api/'+path,options)
+ if(res.status===400&&body instanceof FormData)throw Error('请检查附件名称、消息内容和 @ 成员名')
+ if(res.status===413&&body instanceof FormData)throw Error('每条消息最多 8 个附件，合计不超过 32 MiB')
  if(!res.ok&&path.startsWith('resources')&&res.status===400)throw Error(body?.kind==='skill'?'请检查技能目录，目录内需要有 SKILL.md 文件。':body?.kind==='secret'?'请检查资源名称、环境变量名和凭据值。':'请检查资源名称及目录路径。外部目录必须已存在且位于允许访问的根目录中。')
  if(!res.ok&&path==='resources'&&res.status===409)throw Error('名称重复，或所选目录与已注册目录重叠。')
  if(!res.ok&&path.startsWith('memory/')&&res.status===409)throw Object.assign(Error('记忆文件冲突'),{status:409})
@@ -102,12 +105,14 @@ function chat(){
  <div class="thread"><header class="between"></header><div id="feed"></div>
  <div class="compose">${r.archived?'<p class="hint">此群已归档 · 可在群设置中恢复</p>':`<form id="composer" class="composer">
  <textarea id="text" aria-label="消息内容" maxlength="6000" rows="2" placeholder="${r.dm?'给 '+label(r)+' 发消息…':'发给负责人 '+user(r.lead)+'，或 @ 其他成员…'}">${esc(drafts[rid])}</textarea>
- <div class="row attachments"><label class="inline">附件<input id="upload" type="file" accept=".md,.txt,.csv,.json,.log,.diff,.patch"></label></div>
+ <div class="row attachments"><input id="upload" type="file" aria-label="选择附件" multiple hidden>${btn('attach','添加附件','plus')}
+ <small>最多 8 个 · 合计 32 MiB · ${r.dm?'存入员工个人目录':'群成员可见'}</small></div>
+ <div id="file-list" aria-live="polite"></div>
  <div class="between"><div class="row">${r.dm?'':btn('mention','@ 成员')}</div>
  <button class="primary" id="send" aria-label="发送" aria-keyshortcuts="Control+Enter">发送 ${icon('send')}</button></div></form>
  <div class="hint">Ctrl + Enter 发送　·　Enter 换行　·　@成员 指定回复人</div>`}</div></div><div class="info" hidden></div>`
  $('#search').value=filter
- roomList(); chromeRoom();feed(true)
+ roomList(); chromeRoom();showFiles();feed(true)
 }
 function chromeRoom(){
  const r=room()
@@ -350,11 +355,37 @@ async function post(path,payload,after){
  if(after)await after(value)
  }finally{busy=false}
 }
+function showFiles(){
+ const list=$('#file-list')
+ if(!list)return
+ list.innerHTML=(fileDrafts[rid]||[]).map((f,i)=>`<span class="file-item"><span title="${esc(f.name)}">${esc(f.name)}</span>${btn('removeFile','移除 '+esc(f.name),'close','square',i)}</span>`).join('')
+}
+function compose(id,message,files){
+ if(!files.length)return {path:'rooms/'+id+'/messages',payload:{message}}
+ validateFiles(files)
+ const payload=new FormData()
+ payload.append('message',message)
+ for(const file of files)payload.append('file',file)
+ return {path:'rooms/'+id+'/attachments',payload}
+}
+function validateFiles(files){
+ if(files.length>8)throw Error('每条消息最多 8 个附件')
+ if(files.reduce((n,f)=>n+f.size,0)>32*1024*1024)throw Error('附件合计不能超过 32 MiB')
+}
 document.addEventListener('input',e=>{
  if(e.target.id==='search'){filter=e.target.value;roomList()}
  if(e.target.id==='text')drafts[rid]=e.target.value
 })
-document.addEventListener('change',e=>{if(e.target.name==='member')leaders()})
+document.addEventListener('change',e=>{
+ if(e.target.name==='member')leaders()
+ if(e.target.id==='upload'){
+   const files=[...(fileDrafts[rid]||[]),...e.target.files]
+   e.target.value=''
+   try{validateFiles(files)}catch(error){return notify(error.message)}
+   fileDrafts[rid]=files
+   showFiles()
+ }
+})
 document.addEventListener('keydown',e=>{
  if(e.target.id==='text'&&e.key==='Enter'&&e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){
  e.preventDefault();if(!e.repeat&&!busy)$('#composer').requestSubmit()
@@ -365,20 +396,22 @@ async function submit(f){
  if(f.elements.guide)v.previous=f.elements.guide.defaultValue
  switch(f.getAttribute('id')){
  case 'composer':{
- const message=$('#text').value.trim(),id=rid
- if(!message||busy)return
+ const message=$('#text').value.trim(),id=rid,files=fileDrafts[id]||[]
+ if((!message&&!files.length)||busy)return
  drafts[id]=$('#text').value
  if(message.startsWith('@')&&!Object.keys(room().roles).some(k=>db.staff[k].name.toLowerCase()===message.slice(1).split(/\s/)[0].toLowerCase()))return notify('请在开头使用 @成员名，再输入空格和消息')
- const file=$('#upload').files[0]
- if(file?.size>48000)return notify('请选择 12000 字以内的文本文件')
- const attachment=file?file.name+'\n'+await file.text():null
- if(attachment&&(attachment.includes('\0')||attachment.length>12000))return notify('附件须为含文件名 12000 字以内的纯文本')
- if(id!==rid)return
- return post('rooms/'+id+'/messages',{message,attachment},()=>{
- if(id===rid&&$('#upload')){$('#upload').value=''}
- if(id===rid&&$('#text')?.value.trim()===message){drafts[id]='';$('#text').value=''}
- if($('#feed')&&rid===id)feed(true)
- })
+ const {path,payload}=compose(id,message,files)
+ const send=$('#send')
+ if(files.length){send.disabled=true;send.textContent='上传中…'}
+ try{
+   return await post(path,payload,()=>{
+     delete fileDrafts[id]
+     if(id===rid&&$('#text')?.value.trim()===message){drafts[id]='';$('#text').value=''}
+     if($('#feed')&&rid===id){showFiles();feed(true)}
+   })
+ }finally{
+   if(files.length&&send.isConnected){send.disabled=false;chromeRoom()}
+ }
  }
  case 'createResource':{
  const resource={name:v.name.trim(),kind:v.kind}
@@ -408,6 +441,8 @@ function insert(text){
 async function click({act,id}){
  const n=Number(id)
  switch(act){
+ case 'attach':$('#upload').click();break
+ case 'removeFile':fileDrafts[rid].splice(n,1);showFiles();break
  case 'openMemory':selectedMemory=id;return click({act:'tab',id:'note'})
  case 'boardGroup':boardId=n;page();break
  case 'tab':
