@@ -3,6 +3,19 @@
 version = 4
 
 [[package]]
+name = "agent-eval"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64",
+ "managed-agents-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "async-stream"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

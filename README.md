@@ -1,10 +1,11 @@
 # Agent Team
 
-基于 ADX Core 的单机 AI 开发团队。Team 将多个原生 Coding Agent 组织成可以私聊、组群、点名协作和跟踪进度的工作台。Managed Agents SDK 可以单独嵌入其他 Rust 应用。
+基于 ADX Core 的单机 AI 开发团队。Team 将多个原生 Coding Agent 组织成可以私聊、组群、点名协作和跟踪进度的工作台。[Agent Eval](eval/README.md) 用独立会话测评 Agent 和比较指令版本。两个工作台分别内嵌 Managed Agents SDK。
 
 | 目标 | 从这里开始 |
 | --- | --- |
 | 部署工作台、创建员工、配置资源、协作交付 | [Team 使用与部署](team/README.md) |
+| 运行 Agent 测评、比较模型或执行器、从失败样本生成候选指令 | [Agent Eval](eval/README.md) |
 | 在自己的应用里注册 Agent、管理会话和运行 CLI | [Managed Agents SDK 接入指南](managed-agents-sdk/README.md) |
 | 理解 SDK 的职责、会话状态和恢复保证 | [Managed Agents SDK 设计](managed-agents-sdk/DESIGN.md) |
 | 理解环境、原生会话、记忆和文件的生命周期 | [架构设计](docs/architecture-v0.1.md) |
@@ -29,21 +30,24 @@
 
 ```text
 浏览器
-  └─ Team（Rust 应用，Web 与业务 API）
-       ├─ 员工、群聊、授权、定时汇报 → team.db
-       ├─ 个人与群长期记忆 → 各自目录的 MEMORY.md
-       └─ Managed Agents SDK（进程内 Rust 库）
-            ├─ Agent、Session、事件、检查点 → sessions.db
-            ├─ 独立原生会话目录 → /agent-state
-            └─ 环境绑定与 CLI 适配 → ADX Core → Execd → 原生 CLI → 模型服务
+  ├─ Team :8787（员工、群聊、授权、记忆和任务）
+  │   └─ Managed Agents SDK → sessions.db
+  └─ Agent Eval :8790（题集、版本、测评、判分和改进）
+      └─ Managed Agents SDK → eval-sessions.db
+
+两个进程各自通过 SDK 调用 ADX Core
+  └─ 独立的 ADX 环境 → Execd → 原生 CLI → 模型服务
+       ├─ /agent-state  当前会话的原生状态
+       └─ /work         该会话的工作区
 ```
 
-Cargo 工作区的依赖方向为 `team → managed-agents-sdk`。目前通过 ACP 支持 Codex、DSH 和 MiniMax Code。继续阅读 [Team 如何组织协作](team/README.md#协作设计) 和 [SDK 如何恢复会话](managed-agents-sdk/README.md#会话设计)。
+Cargo 工作区的依赖方向为 `team → managed-agents-sdk` 和 `agent-eval → managed-agents-sdk`。两个应用分进程运行，各自持有 SDK 会话库和环境绑定。目前通过 ACP 支持 Codex、DSH 和 MiniMax Code。继续阅读 [Team 如何组织协作](team/README.md#协作设计) 和 [SDK 如何恢复会话](managed-agents-sdk/README.md#会话设计)。
 
 ## 使用前须知
 
 - 仅在可信个人网络使用。Team 无登录认证，可访问工作台的设备能发起真实模型调用。授权的沙箱程序可读取挂载的凭据。
 - 首次使用可参考 [Team 单机准备](team/README.md#单机准备)，再运行 `./scripts/local-web.sh`。Docker 的 `deploy` 命令会清空工作台数据和托管目录，详见 [Docker 部署](team/README.md#用-docker-运行-team)。
+- 测评应用默认在本机 8790 端口提供网页。参考 [Agent Eval 的配置和判分规则](eval/README.md)。
 - 单独验证 SDK 可运行[两轮会话示例](managed-agents-sdk/examples/session.rs)。使用真实模型前需配置 ADX、镜像和原生凭据。
 
 ## 开发检查
@@ -54,7 +58,7 @@ Cargo 工作区的依赖方向为 `team → managed-agents-sdk`。目前通过 A
 cargo fmt --all -- --check
 cargo test --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-node --test team/tests/*.mjs
+node --test team/tests/*.mjs eval/tests/*.mjs
 bash team/tests/paths.sh
 ```
 

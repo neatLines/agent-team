@@ -56,6 +56,13 @@ Anthropic 在[架构文章](https://www.anthropic.com/research/managed-agents)�
 
 [NVIDIA NeMo Fabric 的多轮调用](https://docs.nvidia.com/nemo/fabric/v0.8.0/sdk/requests-and-runtimes)展示了如何把调用方的请求与可替换的 Harness 解耦。一次调用有自己的身份，执行器可以维护多轮状态，部分适配器支持保存原生引用并在新 Runtime 中继续。这里由 SDK 持有业务键与原生引用的映射，应用围绕 Session 工作。执行和会话是同一套调用契约的两个方面，不要求应用分别管理两层对象。
 
+### Agent 测评和指令改进
+
+[Agent Eval](../eval/README.md) 使用与 Team 相同的 SDK 接口。Team 以群成员维持长期会话。Eval 以一次实验中的一题和一个版本确定会话身份。多轮题沿用上下文，换题、换版本和复测都会新建会话。结果确认后，应用可以在释放环境前通过 `session.environment().exec()` 执行验收命令。
+
+测评的价值来自可核验的结果和对实验条件的控制。SDK 提供工作区隔离、原生续接、事件、用量与故障语义。哪些输出算正确、如何处理缺失样本、如何生成候选和何时采用新基线，都由应用决定。复测使用新的工作区，改进会话只接收应用选择的失败样本。单套题上的改善不能证明对未见任务同样有效。
+
+
 ## 组件和信任边界
 
 ```text

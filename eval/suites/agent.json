@@ -1,0 +1,39 @@
+{
+  "name": "代码修复 · 订单与重试",
+  "cases": [
+    {
+      "name": "订单去重",
+      "messages": [
+        "修复工作目录中 solution.mjs 的 solve(orders)。每项有字符串 id、布尔 paid、整数 cents。同一 id 只取最后一条记录，累加其中已付款记录的 cents，返回整数。空数组返回 0。保留 ESM 命名导出 solve，直接修改文件。"
+      ],
+      "judge": {
+        "kind": "javascript",
+        "starter": "export function solve(orders) {\n  return orders.filter(o => o.paid).reduce((sum, o) => sum + o.cents, 0)\n}\n",
+        "checks": [
+          {"name": "空订单", "input": [], "expected": 0},
+          {"name": "取消付款", "input": [{"id":"a","paid":true,"cents":120},{"id":"a","paid":false,"cents":120}], "expected": 0},
+          {"name": "更新金额和独立订单", "input": [{"id":"a","paid":true,"cents":31},{"id":"b","paid":true,"cents":12},{"id":"a","paid":true,"cents":17}], "expected": 29}
+        ]
+      }
+    },
+    {
+      "name": "重试策略 · 需求追加",
+      "messages": [
+        "修改 solution.mjs 的 solve({status,attempt})。当状态码为 429 或 500 至 599，且 attempt 是 1 至 3 的整数时返回 true，其他情况返回 false。保留 ESM 命名导出 solve。",
+        "需求追加。保留上一条的全部条件，但如果请求对象里 method 是 POST（不区分大小写）且没有非空字符串 idempotencyKey，则一律返回 false。只含空白的 key 也算空。请将最终实现写入原文件。"
+      ],
+      "judge": {
+        "kind": "javascript",
+        "starter": "export function solve({status}) {\n  return status >= 500\n}\n",
+        "checks": [
+          {"name": "限流可重试", "input":{"status":429,"attempt":3}, "expected":true},
+          {"name": "次数上限", "input":{"status":500,"attempt":4}, "expected":false},
+          {"name": "普通客户端错误", "input":{"status":404,"attempt":2}, "expected":false},
+          {"name": "无幂等键", "input":{"status":503,"attempt":1,"method":"post","idempotencyKey":" "}, "expected":false},
+          {"name": "携带幂等键", "input":{"status":502,"attempt":2,"method":"POST","idempotencyKey":"A"}, "expected":true},
+          {"name": "次数必须为整数", "input":{"status":502,"attempt":1.5}, "expected":false}
+        ]
+      }
+    }
+  ]
+}

@@ -37,6 +37,7 @@
 | 场景 | API | 示例 |
 | --- | --- | --- |
 | 多轮对话、进程重启后续接、查询历史、控制执行 | 异步 `managed_agents_sdk::sessions::Client` | [两轮会话](examples/session.rs) |
+| 按题隔离工作区、多轮执行、沙箱验收和版本比较 | `Session::send`、`Session::environment`、`Session::events_after`、`Session::close` | [Agent Eval 工作台](../eval/README.md) · [执行流程](../eval/src/engine.rs) |
 | 应用自行管理 ADX 环境、CLI 会话 ID 和输入 | 阻塞式 `managed_agents_sdk::Adx` | [ACP 客户端](src/acp.rs) |
 
 常规应用从会话 API 开始。底层 `Adx` 使用阻塞 HTTP 客户端，在 Tokio 中应将其创建、调用与释放放进阻塞工作线程。

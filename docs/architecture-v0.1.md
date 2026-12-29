@@ -10,6 +10,12 @@ SDK 通过 ADX HTTP 接口申请环境和管理挂载，通过 Execd 直接运�
 
 ACP 协议和进程控制位于 `managed-agents-sdk/src/acp.rs`。技能目录按授权动态挂载。
 
+## 并列应用 Agent Eval
+
+[Agent Eval](../eval/README.md) 是另一个独立的 Rust 服务。浏览器访问 8790 端口，服务直接嵌入 Managed Agents SDK 并连接 ADX Core。Team 和 Eval 可以共用同一套 ADX 与执行器镜像，分别持有各自的会话库、环境绑定和业务数据。
+
+Eval 将每个版本映射到独立的 Agent 定义。每道题和每个版本的组合创建一个 Session，追问沿用该会话，代码验收使用现有环境的命令接口。判分规则、题集、版本对比、改进建议和基线选择归 Eval。SDK 只提供执行、事件、用量和生命周期能力。
+
 ## 00　部署视图
 
 ```text

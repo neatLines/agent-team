@@ -1,0 +1,20 @@
+{
+  "name": "指令遵循 · 格式与上下文",
+  "cases": [
+    {
+      "name": "从事件提取 JSON",
+      "messages": [
+        "根据这一组记录，输出仅包含最终仍失败的服务及其最后错误码的 JSON 对象，键为服务名，值为整数。后出现的状态覆盖之前的状态。只返回 JSON，无 Markdown。记录依次为 api 503、web 200、jobs 429、api 200、db 502、jobs 500。"
+      ],
+      "judge": {"kind":"json", "expected":{"db":502,"jobs":500}}
+    },
+    {
+      "name": "跨轮保留值",
+      "messages": [
+        "请记住项目代号 JUNIPER，版本 17，环境 dev。不要写入文件，不调用工具。只回答 OK。",
+        "将上轮的环境改为 qa，版本加 2。不要调用工具，只输出 代号/环境/版本，保持大小写，不加其他字符。"
+      ],
+      "judge": {"kind":"text", "expected":"JUNIPER/qa/19"}
+    }
+  ]
+}
