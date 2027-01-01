@@ -119,31 +119,18 @@ impl Monitor {
         s: &Session,
         msg: &Message,
     ) -> managed_agents_sdk::Result<MessageResult> {
-        let mut feed = s.subscribe(None)?;
-        let receipt = s.submit(msg).await?;
+        let run = s.run(msg).await?;
+        let mut feed = run.events()?;
         while let Some(event) = feed.recv().await {
-            let e = event?;
-            if e.request_id.as_ref() != Some(&receipt.request_id) {
-                continue;
-            }
-            self.edit(|t| t.record(&e));
-            if matches!(
-                e.kind,
-                EventKind::Completed
-                    | EventKind::Failed
-                    | EventKind::Unknown
-                    | EventKind::TimedOut
-                    | EventKind::Cancelled
-            ) {
-                let r = s.result(&receipt.request_id)?;
-                self.edit(|t| {
-                    t.model.clone_from(&r.output.model);
-                    t.usage = r.output.usage;
-                });
-                return Ok(r);
-            }
+            let event = event?;
+            self.edit(|t| t.record(&event));
         }
-        Err("session ended without result".into())
+        let result = run.result()?;
+        self.edit(|t| {
+            t.model.clone_from(&result.output.model);
+            t.usage = result.output.usage;
+        });
+        Ok(result)
     }
 }
 

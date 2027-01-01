@@ -128,14 +128,15 @@ impl App {
                 return Err(Verdict::Cancelled);
             }
             let message = Message::new(format!("input-{i}"), prompt);
-            let response = session.send(&message);
+            let run = session.run(&message).await.map_err(fault)?;
+            let response = run.wait();
             tokio::pin!(response);
             let mut cancelled = false;
             let result = loop {
                 tokio::select! {
                     r=&mut response=>break r.map_err(fault)?,
                     _=tokio::time::sleep(Duration::from_millis(350)),if !cancelled=>{
-                        if self.stopping(){cancelled=session.interrupt(&message.request_id).await.is_ok();}
+                        if self.stopping(){cancelled=run.cancel().await.is_ok();}
                     }
                 }
             };
@@ -159,18 +160,8 @@ impl App {
             return Ok(Verdict::Passed);
         };
         if let Some(cmd) = judge.command() {
-            // Collect a bounded preview in the sandbox. Do not follow an
-            // agent-provided path on the host.
-            let source = session
-                .environment()
-                .exec(
-                    "test -f solution.mjs && test ! -L solution.mjs && head -c 7200 solution.mjs"
-                        .into(),
-                )
-                .await
-                .map_err(fault)?;
-            if source.exit_code == 0 {
-                row.solution = Some(source.stdout);
+            if let Ok(source) = session.artifacts().preview("solution.mjs", 7200).await {
+                row.solution = Some(String::from_utf8_lossy(&source).into_owned());
             }
             let output = session.environment().exec(cmd).await.map_err(fault)?;
             Ok(judge.code(output.exit_code, &output.stdout))

@@ -101,17 +101,11 @@ pub(super) async fn improve(coach: &Coach, input: Input) -> managed_agents_sdk::
 }
 
 pub(super) fn policy_source<'a>(
-    status: i32,
-    output: &'a str,
+    source: &'a str,
     base: &str,
 ) -> managed_agents_sdk::Result<&'a str> {
-    let (size, source) = output.split_once('\n').ok_or("missing policy")?;
-    if status != 0
-        || size.trim().parse::<usize>()? != source.len()
-        || source.trim().is_empty()
-        || source.trim() == base.trim()
-    {
-        return Err("missing, incomplete or unchanged policy".into());
+    if source.trim().is_empty() || source.trim() == base.trim() {
+        return Err("missing or unchanged policy".into());
     }
     Ok(source)
 }
@@ -150,18 +144,17 @@ async fn rewrite(
         researcher.model = reply.output.model;
     }
     let mut delivery = json!({"researcher":researcher,"note":reply.output.answer});
-    let result = session
-        .environment()
-        .exec_full(
-            "if test -f knowledge.json && test ! -L knowledge.json; then cat knowledge.json; fi"
-                .into(),
-        )
-        .await?;
-    if result.exit_code != 0 {
-        return Err("unable to read knowledge.json".into());
-    }
-    if !result.stdout.trim().is_empty() {
-        if let Some(finding) = knowledge::Finding::parse(&result.stdout) {
+    let artifacts = session.artifacts();
+    let note = match artifacts.read_text("knowledge.json").await {
+        Ok(text) => text,
+        Err(managed_agents_sdk::sessions::Error::NotFound) => String::new(),
+        Err(_) => {
+            delivery["warning"] = json!("研究发现不可读取，未收录");
+            String::new()
+        }
+    };
+    if !note.trim().is_empty() {
+        if let Some(finding) = knowledge::Finding::parse(&note) {
             delivery["knowledge"] = json!(finding);
             if finding.only {
                 monitor.stage("研究发现", "仅提交研究发现，保留原策略");
@@ -177,10 +170,8 @@ async fn rewrite(
     }
     let candidate: managed_agents_sdk::Result<[String; 12]> = async {
         monitor.stage("检查中", "读取候选 policy.mjs");
-        let command =
-            "test -f policy.mjs && test ! -L policy.mjs && wc -c < policy.mjs && cat policy.mjs";
-        let output = session.environment().exec_full(command.into()).await?;
-        let source = policy_source(output.exit_code, &output.stdout, &base).inspect_err(|_| {
+        let text = artifacts.read_text("policy.mjs").await?;
+        let source = policy_source(&text, &base).inspect_err(|_| {
             monitor.stage("检查失败", "候选源码缺失、未修改或传输不完整");
         })?;
         // Rebuild the judge in a separate directory from the captured source.

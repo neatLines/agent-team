@@ -109,13 +109,8 @@ async fn generate(
             ("engine.mjs", &mut spec.engine),
             ("policy.mjs", &mut spec.policy),
         ] {
-            let output = session
-                .environment()
-                .exec_full(format!(
-                    "test -f {file} && test ! -L {file} && wc -c < {file} && cat {file}"
-                ))
-                .await?;
-            *field = policy_source(output.exit_code, &output.stdout, "")?.into();
+            let source = session.artifacts().read_text(file).await?;
+            *field = policy_source(&source, "")?.to_owned();
         }
         Ok(spec)
     }

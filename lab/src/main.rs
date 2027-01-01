@@ -405,12 +405,10 @@ mod tests {
     }
 
     #[test]
-    fn large_source_is_checked_in_bytes_and_never_silently_truncated() {
+    fn accepts_long_sources_but_rejects_unchanged_or_empty_candidates() {
         let source = format!("// {}\nexport default () => -1", "策略".repeat(6000));
-        let output = format!("{}\n{source}", source.len());
-        assert_eq!(policy_source(0, &output, "base").unwrap(), source);
-        assert!(policy_source(0, &output[..output.len() - 1], "base").is_err());
-        assert!(policy_source(0, &output, &source).is_err());
-        assert!(policy_source(1, &output, "base").is_err());
+        assert_eq!(policy_source(&source, "base").unwrap(), source);
+        assert!(policy_source(&source, &source).is_err());
+        assert!(policy_source("  ", "base").is_err());
     }
 }

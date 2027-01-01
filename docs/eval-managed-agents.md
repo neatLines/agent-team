@@ -123,7 +123,7 @@ async fn evaluate_code(
         session.configure(&settings).await?;
         for (i, prompt) in case.messages.iter().enumerate() {
             let msg = Message::new(format!("input-{i}"), prompt);
-            session.send(&msg).await?;
+            session.run(&msg).await?.wait().await?;
         }
         let output = session.environment().exec(cmd).await?;
         Ok(case.judge.code(output.exit_code, &output.stdout))
@@ -178,7 +178,7 @@ input-1   environment_ready  reused=true   workspace=same_mount
 | a 已付 120，随后改为未付 | 120 | 0 |
 | a 已付 31，b 已付 12，a 更新为已付 17 | 60 | 29 |
 
-1. 最后一条消息完成后，Eval 通过 `session.environment().exec(...)` 在原沙箱获取代码预览，再执行[判分器](../eval/src/grade.rs)生成的 Node.js 命令。命令带有测试输入，期望值留在 Eval 进程。
+1. 最后一条消息完成后，Eval 通过 `session.artifacts().preview("solution.mjs", 7200)` 读取共享目录中的代码预览，再用 `session.environment().exec(...)` 在原沙箱执行[判分器](../eval/src/grade.rs)生成的 Node.js 命令。命令带有测试输入，期望值留在 Eval 进程。
 2. Node.js 在 `/work` 中导入 `solution.mjs`，依次调用 `solve`。Eval 检查退出码和标准输出最后一行的 JSON 数组。订单题必须得到 `[0, 0, 29]` 才通过。重试题在第二轮结束后一次检查六项，覆盖原始条件和追加条件。
 3. Eval 得到判分后调用 `session.close()` 归档会话并尝试释放环境，再记录整题耗时。释放异常单独记录为 `cleanup_error`。宿主机的 `work/<uuid>` 目录和测评记录仍可供排查。
 
