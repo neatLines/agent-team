@@ -304,7 +304,7 @@ impl Lease {
         Ok(text)
     }
 }
-pub fn exec(root: &Path, key: &str, command: String) -> Result<CommandOutput> {
+pub fn exec(root: &Path, key: &str, command: String, tail: Option<usize>) -> Result<CommandOutput> {
     let lease: Lease = serde_json::from_slice(&fs::read(path(root, key)?)?)?;
     let adx = Adx::from_env()?;
     if lease.busy || !adx.exists(&lease.env)? {
@@ -321,10 +321,13 @@ pub fn exec(root: &Path, key: &str, command: String) -> Result<CommandOutput> {
         v["stdout"].as_str().unwrap_or_default(),
         v["stderr"].as_str().unwrap_or_default()
     ))?;
-    let stdout = raw
-        .chars()
-        .skip(raw.chars().count().saturating_sub(8000))
-        .collect();
+    let stdout = match tail {
+        Some(limit) => raw
+            .chars()
+            .skip(raw.chars().count().saturating_sub(limit))
+            .collect(),
+        None => raw,
+    };
     Ok(CommandOutput {
         command,
         environment_id: lease.env.id,

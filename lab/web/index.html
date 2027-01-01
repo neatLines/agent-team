@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Agent Lab · 实验室</title>
+  <link rel="stylesheet" href="/style.css" />
+  <header>
+    <nav>
+      <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+        <path fill="#99f98e" d="M1 3h30v16H9v4h22v7H1V12h22V9H1z" />
+        <path fill="#121618" d="M25 24h4v4h-4z" /></svg
+      >Agent Lab <small>/ 实验室</small><span id="executors"></span>
+    </nav>
+  </header>
+  <main>
+    <section class="experiment-switch">
+      <select id="history" aria-label="实验记录"></select>
+      <div class="controls">
+        <button id="edit-task">编辑实验</button>
+        <button id="reset">＋ 新实验</button>
+      </div>
+    </section>
+    <section>
+      <div>
+        <h1 id="task-heading">贪吃蛇</h1>
+        <p>
+          <span id="task-summary"></span>
+          四人并行研究，六局训练择优，另用六局验证。
+        </p>
+      </div>
+      <div class="controls">
+        <label
+          >轮数
+          <select id="limit">
+            <option>4</option>
+            <option>20</option>
+            <option>100</option>
+            <option>500</option>
+            <option selected value="0">持续运行</option>
+          </select></label
+        >
+        <button id="people">研究员配置</button
+        ><button id="run" disabled class="primary">▶ 开始进化</button>
+      </div>
+    </section>
+    <dialog id="task-editor" aria-labelledby="task-title">
+      <form id="task-form">
+        <section>
+          <h2 id="task-title">新建实验</h2>
+          <button type="button" id="task-cancel">关闭</button>
+        </section>
+        <p id="task-intro"></p>
+        <fieldset id="task-fields">
+          <div class="controls">
+            <button type="button" id="task-empty">空白实验</button>
+            <button type="button" id="task-snake">载入贪吃蛇示例</button>
+            <button type="button" id="task-copy">复制当前实验</button>
+          </div>
+          <div class="task-line">
+            <label
+              >实验名称<input
+                id="task-name"
+                required
+                maxlength="80"
+                placeholder="例如：四台机器的任务调度"
+            /></label>
+            <label
+              >实验种子<input
+                id="task-seed"
+                type="number"
+                min="0"
+                max="999999"
+                required
+            /></label>
+            <label>轮数<select id="task-limit"></select></label>
+          </div>
+          <label
+            >研究任务<textarea
+              id="task-goal"
+              required
+              rows="2"
+              placeholder="研究员要解决什么问题？"
+            ></textarea>
+          </label>
+          <label
+            >实验规则<textarea
+              id="task-rules"
+              required
+              rows="3"
+              placeholder="说明输入、允许的操作、约束条件和结束条件。"
+            ></textarea>
+          </label>
+          <label
+            >评分方式<textarea
+              id="task-scoring"
+              required
+              rows="2"
+              placeholder="写出计分公式和达标条件。统一按高分择优，耗时等成本可取负值。"
+            ></textarea>
+          </label>
+          <div class="controls">
+            <label>设计员<select id="designer"></select></label
+            ><button type="button" id="generate">生成代码并试跑</button>
+          </div>
+          <small
+            >生成会调用一次设计会话。也可以自己填写下方代码，直接试跑，无需模型。</small
+          >
+          <details id="task-code">
+            <summary>评测代码与初始策略 · JavaScript</summary>
+            <p>
+              评测器导出同步函数 play(move, seed)，返回 { score, success, detail
+              }。分数为有限数值，success
+              表示是否达标。策略默认导出同步函数。两个文件均为独立 ES 模块。
+            </p>
+            <label
+              >评测器 · engine.mjs<textarea
+                id="task-engine"
+                spellcheck="false"
+                rows="8"
+              ></textarea>
+            </label>
+            <label
+              >初始策略 · policy.mjs<textarea
+                id="task-policy"
+                spellcheck="false"
+                rows="5"
+              ></textarea>
+            </label>
+          </details>
+        </fieldset>
+        <p role="status" id="task-status"></p>
+        <section>
+          <button type="button" id="try-task">试跑已有代码</button
+          ><button type="submit" class="primary" id="task-create">
+            创建实验
+          </button>
+        </section>
+      </form>
+    </dialog>
+    <dialog id="editor" aria-labelledby="research-title">
+      <form id="roster">
+        <section>
+          <h2 id="research-title">研究员配置</h2>
+          <button type="button" id="cancel">取消</button>
+        </section>
+        <p>
+          每位研究员自主选择算法，并行实验。修改姓名或模型会继承已有代码和成绩。模型留空使用执行器默认设置。
+        </p>
+        <div id="members"></div>
+        <section>
+          <small>保存到当前浏览器，下一轮生效</small
+          ><button class="primary" type="submit">保存配置</button>
+        </section>
+      </form>
+    </dialog>
+    <div id="error" role="alert"></div>
+    <section class="bar">
+      <b id="status"></b><span id="generation"></span><span id="progress"></span
+      ><button id="step" disabled>并行一轮</button
+      ><button title="回放速度" id="speed">1×</button>
+    </section>
+    <article id="pulse">
+      <section>
+        <h2>研究员动态</h2>
+        <button id="open-findings">研究发现 · 0</button>
+        <a id="report-link" href="#detail">研究报告 ↓</a>
+        <small id="connection">连接中</small>
+      </section>
+      <div id="seats"></div>
+      <section class="loghead">
+        <b id="who"></b><small id="usage"></small>
+      </section>
+      <ol id="events" aria-label="近期活动"></ol>
+    </article>
+    <div id="boards"></div>
+    <section class="timeline">
+      <label for="seek">轮次</label
+      ><input type="range" min="0" max="0" value="0" id="seek" /><span
+        id="cursor"
+      ></span
+      ><button id="fork">从此处分叉</button>
+    </section>
+    <div class="panels">
+      <article>
+        <section>
+          <h2>进化曲线</h2>
+          <small>训练均分 / 代</small>
+        </section>
+        <svg id="chart" viewBox="0 0 540 185"></svg>
+      </article>
+      <article>
+        <section>
+          <h2>策略排行</h2>
+          <button id="validate">独立验证</button>
+          <button id="export">导出所选策略 ↓</button>
+        </section>
+        <table>
+          <thead>
+            <tr>
+              <th>策略</th>
+              <th>训练</th>
+              <th>验证</th>
+              <th>本代变化</th>
+            </tr>
+          </thead>
+          <tbody id="ranking"></tbody>
+        </table>
+      </article>
+    </div>
+    <dialog id="validation" aria-labelledby="validation-title">
+      <section>
+        <h2 id="validation-title">独立验证</h2>
+        <button id="dismiss">关闭</button>
+      </section>
+      <p>
+        四份策略共用新局面，不调用模型，不参与择优。下一轮研究员会收到自己当前版本的验证汇总，种子仅在页面显示。
+      </p>
+      <form class="controls" id="validation-form">
+        <label
+          >验证种子
+          <input
+            id="validation-seed"
+            type="number"
+            min="0"
+            max="4294967295"
+            required
+          />
+        </label>
+        <button type="button" id="shuffle">随机换一批</button>
+        <label
+          >每份策略局数
+          <select id="games">
+            <option>10</option>
+            <option selected>100</option>
+            <option>500</option>
+            <option>1000</option>
+          </select>
+        </label>
+        <button class="primary">开始验证</button>
+      </form>
+      <label
+        >验证记录
+        <select id="review-list"></select
+      ></label>
+      <p role="status" id="validation-status"></p>
+      <div class="validation-table">
+        <table>
+          <thead>
+            <tr>
+              <th>研究员</th>
+              <th>训练均分</th>
+              <th>原验证均分</th>
+              <th>独立均分</th>
+              <th>最低 / 最高</th>
+              <th id="success-label">存活率</th>
+            </tr>
+          </thead>
+          <tbody id="scores"></tbody>
+        </table>
+      </div>
+      <small id="success-help"
+        >存活率为走满 240
+        步或通关的局数占比。验证记录按实验保存，反馈只匹配相同策略版本。</small
+      >
+    </dialog>
+    <dialog id="findings" aria-labelledby="findings-title">
+      <section>
+        <h2 id="findings-title">实验研究发现</h2>
+        <button id="close-findings">关闭</button>
+      </section>
+      <p>由四位研究员按需共享。结论和假设由作者提出，未经系统独立验证。</p>
+      <input
+        id="finding-search"
+        type="search"
+        placeholder="搜索研究员、发现或证据"
+        aria-label="搜索研究发现"
+      />
+      <div id="finding-list"></div>
+    </dialog>
+    <article id="detail">
+      <h2 id="strategy"></h2>
+      <div id="report-tabs" class="controls" aria-label="切换研究报告"></div>
+      <p id="report-score"></p>
+      <div id="finding"></div>
+      <div id="report"></div>
+      <details>
+        <summary>当前策略源码</summary>
+        <pre id="code"></pre>
+      </details>
+      <details id="attempt">
+        <summary>最近一次候选源码</summary>
+        <pre id="candidate"></pre>
+      </details>
+    </article>
+    <footer>
+      循环回放训练第一局 · 每局上限 240 步 · 48 步未进食结束 · 暂停会等本轮完成
+    </footer>
+  </main>
+  <script type="module" src="/app.mjs"></script>
+</html>

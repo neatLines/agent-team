@@ -204,6 +204,16 @@ pub struct EnvironmentHandle(Session);
 impl EnvironmentHandle {
     /// Caller must serialize manual commands with message submission.
     pub async fn exec(&self, command: String) -> SdkResult<CommandOutput> {
+        self.exec_inner(command, Some(8000)).await
+    }
+
+    /// Return all redacted output received from ADX, without the SDK log tail.
+    /// Use for known file transfers. Serialize with message submission as for exec.
+    pub async fn exec_full(&self, command: String) -> SdkResult<CommandOutput> {
+        self.exec_inner(command, None).await
+    }
+
+    async fn exec_inner(&self, command: String, tail: Option<usize>) -> SdkResult<CommandOutput> {
         if command.trim().is_empty() || command.contains('\0') || command.len() > 2048 {
             return Err(Error::Invalid);
         }
@@ -214,7 +224,7 @@ impl EnvironmentHandle {
         };
         let root = self.0.client.db.runtime.bindings.clone();
         tokio::task::spawn_blocking(move || {
-            lease::exec(&root, &key, command).map_err(|_| Error::Harness)
+            lease::exec(&root, &key, command, tail).map_err(|_| Error::Harness)
         })
         .await
         .map_err(|_| ERR)?

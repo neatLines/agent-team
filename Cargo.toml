@@ -1,3 +1,3 @@
 [workspace]
-members = ["managed-agents-sdk", "team", "eval"]
+members = ["managed-agents-sdk", "team", "eval", "lab"]
 resolver = "3"

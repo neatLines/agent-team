@@ -1,10 +1,11 @@
 # Agent Team
 
-基于 ADX Core 的单机 AI 开发团队。Team 将多个原生 Coding Agent 组织成可以私聊、组群、点名协作和跟踪进度的工作台。[Agent Eval](eval/README.md) 用独立会话测评 Agent 和比较指令版本。两个工作台分别内嵌 Managed Agents SDK。
+基于 ADX Core 的单机 AI 开发团队。Team 将多个原生 Coding Agent 组织成可以私聊、组群、点名协作和跟踪进度的工作台。[Agent Eval](eval/README.md) 用独立会话测评 Agent 和比较指令版本。[Agent Lab](lab/README.md) 通过 Managed Agents SDK 让 Coding Agent 编写策略，在 ADX 沙箱中仿真评分。
 
 | 目标 | 从这里开始 |
 | --- | --- |
 | 部署工作台、创建员工、配置资源、协作交付 | [Team 使用与部署](team/README.md) |
+| 自定义实验任务、规则和评分方式，或从贪吃蛇示例开始 | [Agent Lab](lab/README.md) |
 | 运行 Agent 测评、比较模型或执行器、从失败样本生成候选指令 | [Agent Eval](eval/README.md) |
 | 在自己的应用里注册 Agent、管理会话和运行 CLI | [Managed Agents SDK 接入指南](managed-agents-sdk/README.md) |
 | 理解 SDK 的职责、会话状态和恢复保证 | [Managed Agents SDK 设计](managed-agents-sdk/DESIGN.md) |
@@ -32,16 +33,18 @@
 浏览器
   ├─ Team :8787（员工、群聊、授权、记忆和任务）
   │   └─ Managed Agents SDK → sessions.db
-  └─ Agent Eval :8790（题集、版本、测评、判分和改进）
-      └─ Managed Agents SDK → eval-sessions.db
+  ├─ Agent Eval :8790（题集、版本、测评、判分和改进）
+  │   └─ Managed Agents SDK → eval-sessions.db
+  └─ Agent Lab :8791（策略编写、仿真和回放）
+      └─ Managed Agents SDK → lab.db
 
-两个进程各自通过 SDK 调用 ADX Core
+三个应用各自通过 SDK 调用 ADX Core
   └─ 独立的 ADX 环境 → Execd → 原生 CLI → 模型服务
        ├─ /agent-state  当前会话的原生状态
        └─ /work         该会话的工作区
 ```
 
-Cargo 工作区的依赖方向为 `team → managed-agents-sdk` 和 `agent-eval → managed-agents-sdk`。两个应用分进程运行，各自持有 SDK 会话库和环境绑定。目前通过 ACP 支持 Codex、DSH 和 MiniMax Code。继续阅读 [Team 如何组织协作](team/README.md#协作设计) 和 [SDK 如何恢复会话](managed-agents-sdk/README.md#会话设计)。
+Cargo 工作区的依赖方向为 `team → managed-agents-sdk`、`agent-eval → managed-agents-sdk` 和 `agent-lab → managed-agents-sdk`。三个应用分进程运行，各自持有 SDK 会话库和环境绑定。目前通过 ACP 支持 Codex、DSH 和 MiniMax Code。继续阅读 [Team 如何组织协作](team/README.md#协作设计) 和 [SDK 如何恢复会话](managed-agents-sdk/README.md#会话设计)。
 
 ## 使用前须知
 
@@ -58,7 +61,7 @@ Cargo 工作区的依赖方向为 `team → managed-agents-sdk` 和 `agent-eval 
 cargo fmt --all -- --check
 cargo test --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-node --test team/tests/*.mjs eval/tests/*.mjs
+node --test team/tests/*.mjs eval/tests/*.mjs lab/tests/*.mjs
 bash team/tests/paths.sh
 ```
 
