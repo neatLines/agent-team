@@ -4,6 +4,8 @@
 
 [执行代码](src/engine.rs)直接使用 [Managed Agents SDK](../managed-agents-sdk/README.md)。应用自行管理版本、题集、评分、比较和改进建议。Team 的员工、群、记忆和数据库不参与测评。
 
+[接入案例 · 用 Managed Agents SDK 比较两版编码 Agent](../docs/eval-managed-agents.md) 从一次真实测评出发，跟踪两轮需求在同一 Session 中的执行、沙箱验收和指令改进流程。
+
 ## 跑一次测评
 
 准备 Linux、Rust 1.95、可用的 ADX Core、[原生执行器镜像和登录目录](../docs/native.md)。在仓库根目录执行。示例中的镜像变量和登录目录变量需替换为本机实际配置。
