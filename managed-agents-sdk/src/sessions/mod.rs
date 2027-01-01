@@ -140,6 +140,8 @@ pub enum Error {
     Forbidden,
     Unsupported,
     Harness,
+    /// Native turn ended on a model connection failure. Tools may already have run.
+    ModelTransport,
     Cancelled,
     TimedOut,
     Unknown,
@@ -163,6 +165,7 @@ impl std::fmt::Display for Error {
             Self::TimedOut => "execution timed out",
             Self::Unknown => "execution outcome unknown",
             Self::Harness => "adapter failed",
+            Self::ModelTransport => "model connection interrupted",
             Self::Unavailable => "execution unavailable",
             Self::Internal => "internal session failure",
         })

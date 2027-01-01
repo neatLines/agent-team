@@ -176,6 +176,7 @@ fn saved_result(c: &Connection, id: i64, sid: i64) -> SdkResult<MessageResult> {
             match data["reason"].as_str() {
                 Some("recovery_required") => Err(Error::RecoveryRequired),
                 Some("environment") => Err(Error::Environment),
+                Some("model_transport") => Err(Error::ModelTransport),
                 Some("harness_stopped") => Err(Error::Stopped(
                     serde_json::from_value(data["stop_reason"].clone()).map_err(|_| ERR)?,
                 )),
@@ -193,6 +194,7 @@ const RECOVERY: &str = r#"{"reason":"recovery_required"}"#;
 enum Outcome {
     Confirmed(Box<crate::Reply>, Option<Checkpoint>),
     Error(Error),
+    Transport(Checkpoint),
 }
 
 impl Execution {
@@ -221,7 +223,7 @@ impl Execution {
         };
         let limit = plan.timeout_seconds;
         let ctx = &self.input.context;
-        let mut ready = false;
+        let mut ready = None;
         let mut acquired = false;
         let mut run = || -> crate::Result<Outcome> {
             let mut workspace = ctx.workspace.clone();
@@ -282,7 +284,7 @@ impl Execution {
                 envs,
                 timeout: limit,
             };
-            let mut reply = adx.drive(
+            let reply = adx.drive(
                 env,
                 cli,
                 &native.prompt,
@@ -293,8 +295,8 @@ impl Execution {
                             self.record(db, EventKind::Capabilities, json!(caps))?
                         }
                         Progress::Ready(sid) => {
-                            native.ready(db, self.sid, &self.input.request_id, sid)?;
-                            ready = true;
+                            native.ready(db, self.sid, &self.input.request_id, sid.clone())?;
+                            ready = Some(sid);
                             self.tool(
                                 db,
                                 adapter,
@@ -358,15 +360,28 @@ impl Execution {
                     }
                     Ok(None)
                 },
-            )?;
-            reply.answer = lease.redact(reply.answer.trim().into())?;
-            let checkpoint = native.confirm(reply.session.clone()).ok();
+            );
+            let outcome = match reply {
+                Ok(mut reply) => {
+                    reply.answer = lease.redact(reply.answer.trim().into())?;
+                    let checkpoint = native.confirm(reply.session.clone()).ok();
+                    Outcome::Confirmed(Box::new(reply), checkpoint)
+                }
+                Err(e) if e.downcast_ref::<Error>() == Some(&Error::ModelTransport) => {
+                    // The native turn ended, even though the task did not complete.
+                    // If the marker write fails, leave the outcome unconfirmed.
+                    let checkpoint = native.confirm(ready.clone().ok_or(Error::Unknown)?)?;
+                    let _ = self.tool(db, "error", "model_transport");
+                    Outcome::Transport(checkpoint)
+                }
+                Err(e) => return Err(e),
+            };
             lease.home = Some(native.home);
             if lease.save(&db.runtime.bindings, &self.key, false).is_err() {
                 let _ = self.tool(db, "cleanup", "pending");
             }
             let _ = self.tool(db, "idle", adapter);
-            Ok(Outcome::Confirmed(Box::new(reply), checkpoint))
+            Ok(outcome)
         };
         let result = run();
         jobs::finish(db, self.id);
@@ -377,7 +392,7 @@ impl Execution {
                 if acquired && lease::release(&db.runtime.bindings, &self.key).is_err() {
                     let _ = self.tool(db, "cleanup", "pending");
                 }
-                let reason = if ready {
+                let reason = if ready.is_some() {
                     Error::Unknown
                 } else if let Some(
                     e @ (Error::Configuration(_) | Error::Environment | Error::RecoveryRequired),
@@ -411,7 +426,7 @@ impl Execution {
         ).map_err(|_|ERR)?;
         let confirmed = match &outcome {
             Outcome::Confirmed(reply, _) => Some((reply.stop_reason, reply.usage)),
-            Outcome::Error(_) => None,
+            Outcome::Error(_) | Outcome::Transport(_) => None,
         };
         let acknowledged = matches!(confirmed, Some((StopReason::Cancelled, _)));
         let result = match outcome {
@@ -457,6 +472,14 @@ impl Execution {
                     })
                 }
             }
+            Outcome::Transport(checkpoint) => {
+                native::save(&tx, self.sid, &checkpoint)?;
+                Err(if expired {
+                    Error::TimedOut
+                } else {
+                    Error::ModelTransport
+                })
+            }
             Outcome::Error(_) if expired => Err(Error::TimedOut),
             Outcome::Error(e) if cancel && e != Error::Unknown => Err(Error::Cancelled),
             Outcome::Error(e) => Err(e),
@@ -486,6 +509,10 @@ impl Execution {
             Err(Error::Stopped(reason)) => (
                 "failed",
                 Some(json!({"reason":"harness_stopped","stop_reason":reason}).to_string()),
+            ),
+            Err(Error::ModelTransport) => (
+                "failed",
+                Some(json!({"reason":"model_transport"}).to_string()),
             ),
             Err(Error::Unknown) => (
                 "unknown",

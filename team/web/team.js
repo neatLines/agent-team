@@ -144,7 +144,7 @@ function messageView(t){
 function replyView(t){
  const r=room()
  const reports=t.reports||[]
- const failure={cancelled:'已停止本轮推理。',timed_out:'本轮已超时，请先核对已执行的操作。',unknown:'执行结果未知，请先核对工作区和外部操作。',recovery_required:'原生会话暂时无法续接。请检查执行器和会话目录，或新建上下文后再发送。',context_reset:'已重置上下文，原请求没有重发。'}[t.state]||'回复未完成，请查看活动记录。'
+ const failure={cancelled:'已停止本轮推理。',timed_out:'本轮已超时，请先核对已执行的操作。',model_transport:'模型连接中断，本轮未完成。网络恢复后可继续发送消息。已执行的操作可能生效，请先核对进度。',unknown:'执行结果未知，请先核对工作区和外部操作。',recovery_required:'原生会话暂时无法续接。请检查执行器和会话目录，或新建上下文后再发送。',context_reset:'已重置上下文，原请求没有重发。'}[t.state]||'回复未完成，请查看活动记录。'
  const reset=t.failed&&t.state==='recovery_required'&&t.session&&!r.archived?btn('resetContext','新建上下文','','line',t.session+'/'+t.id):''
  const timeline=reports.length?`<details class="turn-reports" data-turn="${t.id}" ${t.reply||t.failed?'':'open'}><summary>进展 · ${reports.length}</summary>${reports.map(x=>`<div class="md"><time>${time(x.stamp)}</time>${renderMarkdown(x.body)}</div>`).join('')}</details>`:''
  return `<div class="msg">${avatar(t.target,36)}<div><strong>${user(t.target)}</strong><small>${t.answer?stamp(t.stamp):"回复中"}</small>${timeline}
@@ -512,7 +512,7 @@ function paintLive(){
 }
 function activityPage(){
  const labels={failed:'执行失败',pausing:'请求暂停',paused:'已暂停',resuming:'恢复中',timed_out:'超时',pending:'推理中',done:'完成',unknown:'结果未知',cancelled:'已停止',cancelling:'正在停止'}
- const rows=activities.map((r,i)=>`<article class="panel run"><div class="between"><strong>${user(r.agent.slice(5))} · ${esc(r.model)} </strong><span>${r.reason==="recovery_required"?"需恢复上下文":esc(labels[r.status]||r.status)} ${stopButton(r)}</span></div>
+ const rows=activities.map((r,i)=>`<article class="panel run"><div class="between"><strong>${user(r.agent.slice(5))} · ${esc(r.model)} </strong><span>${r.reason==="recovery_required"?"需恢复上下文":r.reason==="model_transport"?"模型连接中断":esc(labels[r.status]||r.status)} ${stopButton(r)}</span></div>
  <p>${stamp(r.started)} · 会话 ${r.session}</p>
  <small><span data-elapsed="${i}">${elapsed(r)}</span> 秒　输入 ${r.input} / 输出 ${r.output} tokens</small>
  <div class="trace">${r.tools.map(x=>`<div><b>${esc(x.name)}</b>　${esc(x.detail)}</div>`).join('')}</div><div class="md">${renderMarkdown(r.text)}</div></article>`).join('')

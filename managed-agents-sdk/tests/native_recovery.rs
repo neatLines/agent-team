@@ -155,3 +155,117 @@ async fn native_cancel_and_recreate() -> managed_agents_sdk::Result<()> {
     std::fs::remove_dir_all(state)?;
     Ok(())
 }
+
+/// Rotate only this test's proxy. Each change forces a new ADX environment.
+#[tokio::test]
+#[ignore = "requires ADX, DSH with a proxy-aware provider and a dedicated mount root"]
+async fn dsh_model_transport_recovery() -> managed_agents_sdk::Result<()> {
+    use managed_agents_sdk::sessions::{Error, EventKind, Profile};
+    let state = PathBuf::from(env::var("SDK_STATE_ROOT")?).join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&state)?;
+    println!("test state {}", state.display());
+    let bindings = state.join("bindings");
+    let runtime = RuntimeConfig {
+        images: [("dsh".to_owned(), env::var("ACP_IMAGE")?)].into(),
+        bindings: bindings.clone(),
+        proxy: env::var("MANAGED_AGENTS_PROXY").ok(),
+        timeout_seconds: Some(150),
+        ..Default::default()
+    };
+    let open = |rt| Client::open_with_config(state.join("sessions.db"), rt);
+    let check = async {
+        let label = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+        let id = {
+            let c = open(runtime.clone())?;
+            let a = c.register(&Agent { id: "probe".into() }).await?;
+            c.configure(
+                &a.id,
+                &Profile {
+                    adapter: Some("dsh".into()),
+                    model: env::var("ACP_MODEL")?,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let s = c
+                .session(&SessionInput {
+                    agent_id: a.id,
+                    request_id: "continuity".into(),
+                })
+                .await?;
+            s.configure(&SessionConfig {
+                workspace: WorkspaceSpec {
+                    mounts: vec![
+                        config_mount("dsh", env::var("ACP_CONFIG_PATH")?)
+                            .ok_or("no DSH adapter")?,
+                    ],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await?;
+            s.send(&Message::new(
+                "seed",
+                format!("Remember label {label} without tools or files. Reply only READY."),
+            ))
+            .await?;
+            println!("seed completed");
+            s.id
+        };
+        let interrupted = Message::new("offline", "No tools. Reply only PING.");
+        {
+            let c = open(RuntimeConfig {
+                proxy: Some("http://127.0.0.1:1".into()),
+                ..runtime.clone()
+            })?;
+            let s = c.get_session(id)?;
+            let result = s.send(&interrupted).await;
+            println!("offline status {:?}", s.status("offline")?.reason);
+            if result != Err(Error::ModelTransport) {
+                return Err("expected a confirmed transport failure".into());
+            }
+        }
+        let c = open(runtime)?;
+        let s = c.get_session(id)?;
+        if s.send(&interrupted).await != Err(Error::ModelTransport) {
+            return Err("duplicate did not preserve the original error".into());
+        }
+        let result = s
+            .send(&Message::new(
+                "next",
+                "What was the label? Only the label, no tools.",
+            ))
+            .await?;
+        let events = s.events().await?;
+        let count = |req: &str, kind| {
+            events
+                .iter()
+                .filter(|e| e.request_id.as_deref() == Some(req) && e.kind == kind)
+                .count()
+        };
+        if !result.output.answer.contains(&label)
+            || count("offline", EventKind::PromptSent) != 1
+            || count("next", EventKind::ContextResumed) != 1
+            || count("next", EventKind::PromptSent) != 1
+            || !events.iter().any(|e| {
+                e.request_id.as_deref() == Some("next")
+                    && e.kind == EventKind::EnvironmentReady
+                    && e.data["reused"] == false
+            })
+            || events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Tool | EventKind::ContextReset))
+        {
+            return Err("native continuity or deduplication failed".into());
+        }
+        s.close().await?;
+        println!("native session remembered label in new environment, no replay");
+        managed_agents_sdk::Result::Ok(())
+    }
+    .await;
+    tokio::task::spawn_blocking(move || managed_agents_sdk::sessions::release_all(&bindings))
+        .await??;
+    check?;
+    std::fs::remove_dir_all(state)?;
+    Ok(())
+}

@@ -59,6 +59,7 @@ impl DeliveryFailure {
         match self {
             Self::Execution(SdkError::Cancelled) => "cancelled",
             Self::Execution(SdkError::TimedOut) => "timed_out",
+            Self::Execution(SdkError::ModelTransport) => "model_transport",
             Self::Execution(SdkError::Unknown) => "unknown",
             Self::Execution(SdkError::RecoveryRequired) => "recovery_required",
             _ => "failed",
@@ -340,6 +341,15 @@ pub async fn serve(tailscale: bool) -> std::result::Result<(), Box<dyn std::erro
 #[cfg(test)]
 mod listener_tests {
     use super::*;
+    #[test]
+    fn model_disconnect_is_distinct_from_losing_the_execution_receipt() {
+        assert_eq!(
+            DeliveryFailure::from(SdkError::ModelTransport).state(),
+            "model_transport"
+        );
+        assert_eq!(DeliveryFailure::from(SdkError::Unknown).state(), "unknown");
+    }
+
     #[test]
     fn docker_listener_restricts_hosts_to_selected_port() {
         let (_, hosts) =

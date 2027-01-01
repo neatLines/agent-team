@@ -25,7 +25,7 @@
 ### 恢复时如何判断能否续接
 
 1. 调用方用稳定业务键取得 Session。创建时保存 Agent 的 Profile。修改 Agent 默认值只影响新会话。已有会话通过 `session.refresh_profile().await` 在空闲时采用最新设置。停用检查始终使用 Agent 当前状态。
-2. SDK 将原生目录挂载到 `/agent-state`。每个 Session 的当前上下文独享 `/agent-state/home`。在发送 prompt 前，SDK 将原生 ID 和未确认状态写入数据库。正常结束或原生确认取消后，更新宿主机标记与数据库检查点。
+2. SDK 将原生目录挂载到 `/agent-state`。每个 Session 的当前上下文独享 `/agent-state/home`。在发送 prompt 前，SDK 将原生 ID 和未确认状态写入数据库。收到可信终态后，更新宿主机标记与数据库检查点。这包括 DSH 明确确认本轮因模型连接中断而结束的情况。
 3. 下一条消息校验执行器、目录与标记，按协议能力调用 `session/resume` 或 `session/load`。确认原生身份后记录 `context_resumed`。回放的 ACP 历史不重复入账。
 4. 原生状态未经确认、文件缺失或需要更换执行器时，返回 `Error::RecoveryRequired`。先核对外部操作、恢复目录或重新尝试续接。决定放弃原上下文后可在空闲时调用 `session.reset_context()?`，必要时再刷新 Profile。下一条新消息会使用新的原生目录。旧事件、已经产生的文件和旧 HOME 保留。
 5. `environment_ready` 事件的 `workspace` 字段区分首次挂载、同一挂载、挂载变化、临时目录复用或新建。它描述挂载配置，不证明文件内容未被改变。
@@ -37,7 +37,7 @@
 | 场景 | API | 示例 |
 | --- | --- | --- |
 | 多轮对话、进程重启后续接、查询历史、控制执行 | 异步 `managed_agents_sdk::sessions::Client` | [两轮会话](examples/session.rs) |
-| 按题隔离工作区、多轮执行、沙箱验收和版本比较 | `Session::send`、`Session::environment`、`Session::events_after`、`Session::close` | [Agent Eval 工作台](../eval/README.md) · [执行流程](../eval/src/engine.rs) |
+| 按题隔离工作区、多轮执行、沙箱验收和版本比较 | `Session::send`、`Session::environment`、`Session::events_after`、`Session::close` | [测评接入案例](../docs/eval-managed-agents.md) · [Agent Eval 工作台](../eval/README.md) · [执行流程](../eval/src/engine.rs) |
 | 应用自行管理 ADX 环境、CLI 会话 ID 和输入 | 阻塞式 `managed_agents_sdk::Adx` | [ACP 客户端](src/acp.rs) |
 
 常规应用从会话 API 开始。底层 `Adx` 使用阻塞 HTTP 客户端，在 Tokio 中应将其创建、调用与释放放进阻塞工作线程。
@@ -84,7 +84,13 @@ cargo run --locked -p managed-agents-sdk --example session
 使用上面的环境变量可单独运行真实模型回归。测试使用 `TrustedSandbox`，要求执行器运行一次 `sleep 20`。收到工具事件后请求停止，检查 ACP 取消确认，释放测试环境，再验证新环境的原生续接与随机标记。成功时清理测试目录，失败时保留现场。默认测试跳过这一项。
 
 ```bash
-cargo test --locked -p managed-agents-sdk --test native_recovery -- --ignored --nocapture
+cargo test --locked -p managed-agents-sdk --test native_recovery native_cancel_and_recreate -- --ignored --nocapture
+```
+
+另一个测试验证 DSH 在模型连接中断后能否原生续接。请为 `ACP_IMAGE` 和 `ACP_CONFIG_PATH` 选择 DSH 镜像及配置，`ACP_MODEL` 选用支持代理的真实模型。测试只为第二条消息设置不可达的回环代理。恢复原配置后，重复同一请求只返回已保存的错误，下一条新消息必须在新环境里答出第一条消息的随机记号。
+
+```bash
+cargo test --locked -p managed-agents-sdk --test native_recovery dsh_model_transport_recovery -- --ignored --nocapture
 ```
 
 ## 接入已有应用
@@ -153,6 +159,8 @@ async fn observe(s: &Session, cursor: Option<i64>) -> managed_agents_sdk::Result
 ```
 
 `submit` 返回 SDK 已接收的回执，`prompt_sent` 表示已写入执行器输入流。查询进度使用 `status`，读取已保存的回复使用 `session.result(request_id)`。后者不重新提交输入，执行中返回 `Conflict`，找不到返回 `NotFound`。若游标已越过其终态，订阅不会重复发送。`events_after(Some(cursor)).await` 每页最多 100 条。`subscribe` 按相同游标补读后继续跟随，关闭会话后结束。实时片段通过 `send_stream` 查看。工具事件通过 `call_id` 关联同一次调用。`update` 区分初次通知与更新，`status` 仅在执行器上报时存在。
+
+DSH 通过原生 `turn/end` 确认模型传输错误且 ACP 返回对应的 prompt 错误时，`send` 返回 `Error::ModelTransport`，状态为 `failed`，原因为 `model_transport`。网络恢复后可以在同一 Session 中使用新的 `request_id` 发送后续指令。SDK 不会重跑旧请求，已经执行的工具可能仍有外部影响。
 
 静态配置错误可按 `Error::Configuration(ConfigIssue)` 区分。环境准备或释放失败使用 `Error::Environment`。可识别的非正常结束，如 `max_tokens`、`refusal`，使用 `Error::Stopped(StopReason)`。`Unknown` 仍表示没有可信的最终结果，不能据此重发有外部副作用的消息。
 

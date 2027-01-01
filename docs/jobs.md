@@ -24,4 +24,5 @@ Team 通过 POST 调用 `/api/sessions/{id}/pause`、`/resume`、`/interrupt` �
 - 停止先记录 `interrupt_requested`。已发出的 prompt 等待 ACP 的 `cancelled` 终态，轮询时检查 5 秒确认窗口。正常完成先到则保留答案。未获得终态时尝试回收进程并记录 `unknown`。输入发送前取消可以直接结束。`cancel_confirmed` 指示是否有原生取消确认。取消和超时均不会回滚外部操作。
 - 默认不限制单次推理总时长。SDK 的 `RuntimeConfig.timeout_seconds` 与 `Profile.timeout_seconds` 均默认为 `None`。只配置一个时按指定值执行，同时设置时取较小值。Team 使用 `TEAM_RUN_TIMEOUT_SECONDS` 设置应用时限，留空或未设置表示不限时。Team 和 Profile 均接受 1 至 86400 的整数秒数。
 - 显式时限从申请环境前开始计算，SDK 在控制轮询时检查，阻塞中的 ADX 请求会影响响应时间。仅显式限时时向 Execd 的 `process.start` 传递相应的进程运行秒数。单次 HTTP 请求超时、ADX 空闲暂停及执行器自身的工具时限保持独立。
+- DSH 明确报告本轮因模型连接中断而结束时，SDK 返回 `failed` 和 `reason=model_transport`。Team 将投递标记为 `model_transport`，允许网络恢复后继续发送新消息。SDK 没有收到可信终态时仍记录 `unknown`。
 - 成功为 `done`，取消为 `cancelled`，超时为 `timed_out`，准备失败或执行器明确报告截断、拒绝时为 `failed`，通过 `reason` 和 `stop_reason` 区分。未知结果为 `unknown`。收到可识别的原生终态后可更新检查点。标记缺失时需核对原生历史。继续操作要求当前执行线程仍然存在，不提供跨服务重启的进程恢复。

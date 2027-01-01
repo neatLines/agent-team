@@ -135,6 +135,8 @@ docker push "$TEAM_MCODE_IMAGE"
 
 在员工表单选择 MiniMax Code，模型 ID 可填 `custom_provider:example/example-model` 或留空。SDK 在 ADX 内运行 `mcode acp --config /harness-config/config.yaml`。
 
+可选将 [MiniMax 主动汇报示例](../deploy/examples/mcode.append-system-prompt.md) 保存到 MiniMax 配置目录的 `append-system-prompt.md`。文件存在时，适配器启动 `mcode acp` 时附加 `--append-system-prompt-file /harness-config/append-system-prompt.md`。MiniMax Code 自己加载并执行这些沟通要求，共用配置目录的会话在下次启动进程时生效。删除该文件即可恢复默认提示词。
+
 ## DSH 用量
 
 DSH 的 ACP 适配在沙箱内通过 Cordis 插件转发当前会话的 `assistant/message` 用量数字。一次请求的输入是各步未缓存输入、缓存读取与缓存写入之和，输出是各步输出之和。上下文占用量不计入。若原生 ACP 结束消息直接提供用量，优先使用该值。统计只覆盖当前会话，独立子会话不合并。

@@ -86,6 +86,7 @@ pub struct Reply {
     pub answer: String,
     last_message: Option<String>,
     after_tool: bool,
+    transport_ended: bool,
     pub model: String,
     pub usage: Usage,
     adapter: Option<&'static adapters::Adapter>,
@@ -190,12 +191,20 @@ fn response(request: &Value, permission: PermissionPolicy) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported ACP client method"}})
 }
 impl Reply {
+    // A JSON-RPC internal error alone says nothing about the native turn.
+    fn transport_error(&self, error: &Value) -> bool {
+        self.transport_ended && error["code"] == -32603
+    }
     fn update(&mut self, params: &Value, emit: &mut dyn FnMut(Progress)) -> Result<()> {
         if params["sessionId"] != self.session {
             return Ok(());
         }
         let u = &params["update"];
+        let report_on_tool = self.adapter.is_some_and(|a| a.id == "mcode");
         match u["sessionUpdate"].as_str() {
+            Some("_dsh/transport_error") if self.adapter.is_some_and(|a| a.id == "dsh") => {
+                self.transport_ended = true;
+            }
             Some("agent_message_chunk") if u["content"]["type"] == "text" => {
                 if let Some(text) = u["content"]["text"].as_str() {
                     // A tool boundary or a new message starts a separate assistant reply.
@@ -205,7 +214,8 @@ impl Reply {
                             && self.last_message.is_some()
                             && self.last_message.as_deref() != id)
                     {
-                        if !self.answer.trim().is_empty() {
+                        let already_reported = self.after_tool && report_on_tool;
+                        if !already_reported && !self.answer.trim().is_empty() {
                             emit(Progress::Report(std::mem::take(&mut self.answer)));
                         }
                         self.answer.clear();
@@ -235,6 +245,11 @@ impl Reply {
                     return Ok(());
                 }
                 if !update {
+                    // MiniMax can run many tools before its next text chunk. Keep the
+                    // answer available in case this was also the last public text.
+                    if report_on_tool && !self.after_tool && !self.answer.trim().is_empty() {
+                        emit(Progress::Report(self.answer.clone()));
+                    }
                     self.after_tool = true;
                 }
                 let kind = u["kind"]
@@ -390,7 +405,16 @@ impl Connection<'_> {
                         outstanding = None;
                     } else if msg["id"] == self.seq {
                         if let Some(error) = msg.get("error") {
-                            return Err(format!("ACP {method} error {}", error["code"]).into());
+                            if method == "session/prompt"
+                                && stream.as_ref().is_some_and(|r| r.transport_error(error))
+                            {
+                                return Err(sessions::Error::ModelTransport.into());
+                            }
+                            return Err(format!(
+                                "ACP {method} error {}",
+                                error["code"].as_i64().unwrap_or_default()
+                            )
+                            .into());
                         }
                         result = Some(msg.get("result").ok_or("missing ACP result")?.clone());
                     }
@@ -651,6 +675,37 @@ impl Adx {
 mod tests {
     use super::*;
     #[test]
+    fn mcode_reports_before_tools_without_repeating_at_the_next_text() {
+        let mut reply = Reply {
+            session: "s".into(),
+            adapter: adapters::adapter("mcode"),
+            ..Default::default()
+        };
+        let mut reports = vec![];
+        for (kind, text) in [
+            ("agent_message_chunk", "已"),
+            ("agent_message_chunk", "验证"),
+            ("tool_call", ""),
+            ("tool_call", ""),
+            ("agent_message_chunk", "完成"),
+        ] {
+            let params = json!({"sessionId":"s","update":{"sessionUpdate":kind,"kind":"execute","content":{"type":"text","text":text}}});
+            reply
+                .update(&params, &mut |event| {
+                    if let Progress::Report(report) = event {
+                        reports.push(report)
+                    }
+                })
+                .unwrap();
+            if kind == "tool_call" {
+                assert_eq!(reports, ["已验证"]);
+                assert_eq!(reply.answer, "已验证");
+            }
+        }
+        assert_eq!(reports, ["已验证"]);
+        assert_eq!(reply.answer, "完成");
+    }
+    #[test]
     fn updates_keep_only_public_assistant_text_for_the_current_session() {
         let mut r = Reply {
             session: "s".into(),
@@ -675,6 +730,29 @@ mod tests {
         }
         assert_eq!(r.answer, "你好");
         assert_eq!(tools, ["execute"]);
+    }
+    #[test]
+    fn transport_requires_matching_dsh_terminal_event_and_prompt_error() {
+        let error = json!({"code":-32603,"data":"sensitive"});
+        for (adapter, session, known) in [
+            ("dsh", "s", true),
+            ("dsh", "other", false),
+            ("codex", "s", false),
+        ] {
+            let mut r = Reply {
+                session: "s".into(),
+                adapter: adapters::adapter(adapter),
+                ..Default::default()
+            };
+            assert!(!r.transport_error(&error));
+            r.update(
+                &json!({"sessionId":session,"update":{"sessionUpdate":"_dsh/transport_error"}}),
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(r.transport_error(&error), known);
+            assert!(!r.transport_error(&json!({"code":-32602})));
+        }
     }
     #[test]
     fn dsh_counts_current_session_steps_and_ignores_context_occupancy() {

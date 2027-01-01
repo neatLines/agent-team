@@ -43,4 +43,8 @@ test('only a recovery failure offers reset, without concealing unknown or cancel
  assert.doesNotMatch(reply({...item,state:'cancelled'}),/resetContext/)
  assert.match(reply({...item,state:'cancelled'}),/已停止/)
  assert.match(reply({...item,state:'unknown'}),/执行结果未知/)
+ const network=reply({...item,state:'model_transport'})
+ assert.match(network,/模型连接中断/)
+ assert.match(network,/继续发送/)
+ assert.doesNotMatch(network,/resetContext|执行结果未知/)
 })

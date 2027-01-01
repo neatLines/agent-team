@@ -217,3 +217,60 @@ async fn durable_output_survives_config_changes_and_preserves_missing_usage() {
     assert_eq!(event.kind, EventKind::Failed);
     assert_eq!(event.data["stop_reason"], "max_tokens");
 }
+
+#[tokio::test]
+async fn transport_failure_preserves_checkpoint_not_answer_and_never_replays() {
+    let c = Client::in_memory().unwrap();
+    let s = setup(&c).await;
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let rt = RuntimeConfig {
+        native_root: Some(dir.clone()),
+        ..Default::default()
+    };
+    let job = admit(&c.db, s.id, &input(&s, "first")).unwrap().1.unwrap();
+    let profile = Profile {
+        adapter: Some("dsh".into()),
+        ..Default::default()
+    };
+    let n = Native::prepare(
+        &rt,
+        &job.key,
+        &mut WorkspaceSpec::default(),
+        None,
+        &profile,
+        &job.input.context,
+        "question",
+    )
+    .unwrap();
+    n.ready(&c.db, s.id, "first", "native".into()).unwrap();
+    let cp = n.confirm("native".into()).unwrap();
+    assert_eq!(
+        job.finish(&c.db, Outcome::Transport(cp)),
+        Err(Error::ModelTransport)
+    );
+    assert_eq!(s.result("first"), Err(Error::ModelTransport));
+    assert_eq!(
+        s.send(&Message::new("first", "question")).await,
+        Err(Error::ModelTransport)
+    );
+    let status = s.status("first").unwrap();
+    assert_eq!(status.status, "failed");
+    assert_eq!(status.reason.as_deref(), Some("model_transport"));
+    let event = s.events().await.unwrap().pop().unwrap();
+    assert_eq!(event.kind, EventKind::Failed);
+    assert_eq!(event.data, json!({"reason":"model_transport"}));
+    let next = admit(&c.db, s.id, &input(&s, "next")).unwrap().1.unwrap();
+    let resumed = Native::prepare(
+        &rt,
+        &next.key,
+        &mut WorkspaceSpec::default(),
+        next.prior.as_ref(),
+        &profile,
+        &next.input.context,
+        "next",
+    )
+    .unwrap();
+    assert_eq!(resumed.session.as_deref(), Some("native"));
+    assert_eq!(resumed.prompt, "next");
+    std::fs::remove_dir_all(dir).unwrap();
+}

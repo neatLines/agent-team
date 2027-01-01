@@ -16,11 +16,18 @@ pub(super) const ADAPTER: Adapter = Adapter {
 cat > "$HOME/acp-usage.mjs" <<'DSH_USAGE'
 export const name = "acp-usage";
 export function apply(ctx) {
+ function notify(session, update) {
+  process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"session/update",params:{sessionId:session.header.id,update}})+"\n");
+ }
  ctx.on("session/event", (session, event) => {
+  // A terminal transport error is distinct from a retry or a lost ACP stream.
+  if (event.type === "turn/end" && event.data.reason?.kind === "error" && event.data.reason.error?.code === "TRANSPORT") {
+   notify(session, {sessionUpdate:"_dsh/transport_error"});
+   return;
+  }
   if (event.type !== "assistant/message" || !event.data.usage) return;
   const {inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens} = event.data.usage;
-  const update = {sessionUpdate:"_dsh/usage", inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens};
-  process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"session/update",params:{sessionId:session.header.id,update}})+"\n");
+  notify(session, {sessionUpdate:"_dsh/usage", inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens});
  });
 }
 DSH_USAGE
