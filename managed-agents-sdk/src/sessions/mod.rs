@@ -40,6 +40,14 @@ impl Default for RuntimeConfig {
         }
     }
 }
+mod run;
+pub use run::Run;
+mod batch;
+pub use batch::{Batch, BatchCancel, BatchHandle};
+mod artifact;
+pub use artifact::Artifacts;
+mod worker;
+pub use worker::RunWorker;
 mod events;
 pub use events::{Event, EventKind};
 mod lease;
@@ -201,17 +209,24 @@ const SCHEMA:&str="PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS run_context(run INTEGER PRIMARY KEY REFERENCES runs(id),body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS checkpoints(sid INTEGER PRIMARY KEY REFERENCES sessions(id),body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS message_results(run INTEGER PRIMARY KEY REFERENCES runs(id),state TEXT NOT NULL,result TEXT);";
-fn init(conn: &Connection) -> rusqlite::Result<()> {
+fn init(conn: &mut Connection, worker: bool) -> rusqlite::Result<()> {
+    conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
     conn.execute_batch(SCHEMA)?;
 
     jobs::init(conn)?;
     conn.execute_batch(events::SCHEMA)?;
     conn.execute("INSERT OR IGNORE INTO session_profiles SELECT s.id,coalesce(p.body,'{}') FROM sessions s LEFT JOIN profiles p ON p.agent=s.agent",[])?;
-    conn.execute("UPDATE live SET elapsed=cast((julianday('now')-started)*86400000 as integer) WHERE elapsed IS NULL",[])?;
-    conn.execute(
-        "UPDATE message_results SET state='unknown',result=json_object('reason','owner_restarted') WHERE state IN ('pending','cancelling')",
-        [],
-    )?;
+    let tx = conn.transaction()?;
+    // App and worker own disjoint sets of executions. Only reconcile our own lost owner.
+    let scope = if worker {
+        "run IN (SELECT run FROM durable_jobs WHERE claimed=1)"
+    } else {
+        "run NOT IN (SELECT run FROM durable_jobs)"
+    };
+    tx.execute(&format!("UPDATE live SET elapsed=cast((julianday('now')-started)*86400000 as integer) WHERE elapsed IS NULL AND {scope}"),[])?;
+    tx.execute(&format!("UPDATE message_results SET state='unknown', result=json_object('reason',?) WHERE state IN ('pending','cancelling') AND {scope}"),
+        [if worker {"worker_restarted"} else {"owner_restarted"}])?;
+    tx.commit()?;
     Ok(())
 }
 fn agent(conn: &Connection, id: &str) -> Result<Agent, Error> {
@@ -265,7 +280,8 @@ impl Client {
         owner: Option<File>,
         runtime: RuntimeConfig,
     ) -> rusqlite::Result<Self> {
-        init(&conn)?;
+        let mut conn = conn;
+        init(&mut conn, false)?;
         Ok(Self {
             db: Arc::new(Database {
                 conn: Mutex::new(conn),

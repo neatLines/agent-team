@@ -274,3 +274,121 @@ async fn transport_failure_preserves_checkpoint_not_answer_and_never_replays() {
     assert_eq!(resumed.prompt, "next");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn worker_retains_claim_across_application_restart_and_publishes_once() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("db");
+    let worker = RunWorker::open(&path, RuntimeConfig::default()).unwrap();
+    assert!(RunWorker::open(&path, RuntimeConfig::default()).is_err());
+    let receipt = {
+        let c = Client::open(&path).unwrap();
+        let s = setup(&c).await;
+        s.enqueue(&Message::new("job", "work"))
+            .await
+            .unwrap()
+            .receipt()
+    };
+    let job = claim(&worker.db).unwrap().unwrap();
+    assert!(claim(&worker.db).unwrap().is_none());
+    {
+        let app = Client::open(&path).unwrap();
+        let r = app.get_run(&receipt).unwrap();
+        assert_eq!(r.status().unwrap().status, "pending");
+        assert_eq!(
+            r.wait_timeout(std::time::Duration::from_millis(5)).await,
+            Ok(None)
+        );
+    }
+    job.finish(&worker.db, confirmed(false, None)).unwrap();
+    drop(worker);
+    let app = Client::open(&path).unwrap();
+    let r = app.get_run(&receipt).unwrap();
+    assert_eq!(r.wait().await.unwrap().output.answer, "answer");
+    assert_eq!(r.status().unwrap().status, "done");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn lost_worker_never_replays_a_claim_and_does_not_touch_inline_work() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("db");
+    let c = Client::open(&path).unwrap();
+    let s = setup(&c).await;
+    let msg = Message::new("once", "do not repeat");
+    let run = s.enqueue(&msg).await.unwrap();
+    let other = c
+        .session(&SessionInput {
+            agent_id: "a".into(),
+            request_id: "other".into(),
+        })
+        .await
+        .unwrap();
+    let inline = admit(&c.db, other.id, &input(&other, "inline"))
+        .unwrap()
+        .1
+        .unwrap();
+    {
+        let worker = RunWorker::open(&path, RuntimeConfig::default()).unwrap();
+        let _lost = claim(&worker.db).unwrap().unwrap();
+    }
+    for _ in 0..2 {
+        let worker = RunWorker::open(&path, RuntimeConfig::default()).unwrap();
+        assert_eq!(
+            run.status().unwrap().reason.as_deref(),
+            Some("worker_restarted")
+        );
+        assert_eq!(s.enqueue(&msg).await.unwrap().result(), Err(Error::Unknown));
+        assert!(!worker.run_once().await.unwrap());
+    }
+    assert_eq!(other.status("inline").unwrap().status, "pending");
+    inline.finish(&c.db, confirmed(false, None)).unwrap();
+    assert_eq!(
+        s.events()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == EventKind::Unknown)
+            .count(),
+        1
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn batch_uses_free_slot_for_other_session_and_keeps_success_after_failure() {
+    let c = Client::in_memory().unwrap();
+    let s = setup(&c).await;
+    let b = c
+        .session(&SessionInput {
+            request_id: "b".into(),
+            agent_id: "a".into(),
+        })
+        .await
+        .unwrap();
+    let job = admit(&c.db, s.id, &input(&s, "first")).unwrap().1.unwrap();
+    let batch = c
+        .batch([
+            (s.clone(), Message::new("first", "question")),
+            (s.clone(), Message::new("later", "later")),
+            (b.clone(), Message::new("fail", "no image")),
+        ])
+        .concurrency(2)
+        .start()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while b.status("fail").is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.status("later").unwrap_err(), Error::NotFound);
+    job.finish(&c.db, confirmed(false, None)).unwrap();
+    let values = batch.wait().await.unwrap();
+    assert_eq!(values[0].as_ref().unwrap().output.answer, "answer");
+    assert!(matches!(values[1], Err(Error::Configuration(_))));
+    assert!(matches!(values[2], Err(Error::Configuration(_))));
+}

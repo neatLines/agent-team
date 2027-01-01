@@ -55,6 +55,7 @@ pub(super) const SCHEMA: &str = r#"
  request TEXT, at_ms INTEGER NOT NULL DEFAULT(CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)),
  kind TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}');
  CREATE INDEX IF NOT EXISTS session_events_cursor ON session_events(sid,id);
+ CREATE INDEX IF NOT EXISTS run_events_cursor ON session_events(sid,request,id);
  CREATE TRIGGER IF NOT EXISTS session_created AFTER INSERT ON sessions BEGIN
    INSERT INTO session_profiles SELECT NEW.id,coalesce((SELECT body FROM profiles WHERE agent=NEW.agent),'{}');
    INSERT INTO session_events(sid,kind) VALUES(NEW.id,'created');
@@ -171,11 +172,28 @@ impl Session {
     }
     /// A page of up to 100 durable events strictly after the supplied cursor.
     pub async fn events_after(&self, after: Option<i64>) -> SdkResult<Vec<Event>> {
+        self.event_page(after, None)
+    }
+    pub(super) fn event_page(
+        &self,
+        after: Option<i64>,
+        request: Option<&str>,
+    ) -> SdkResult<Vec<Event>> {
         let c = self.client.db.lock().map_err(|_| ERR)?;
-        let mut query=c.prepare("SELECT id,request,at_ms,kind,data FROM session_events WHERE sid=? AND id>? ORDER BY id LIMIT 100").map_err(|_|ERR)?;
-        let mut rows = query
-            .query(params![self.id, after.unwrap_or_default()])
-            .map_err(|_| ERR)?;
+        let sql = if request.is_some() {
+            "SELECT id,request,at_ms,kind,data FROM session_events
+             WHERE sid=?1 AND id>?2 AND request=?3 ORDER BY id LIMIT 100"
+        } else {
+            "SELECT id,request,at_ms,kind,data FROM session_events
+             WHERE sid=?1 AND id>?2 ORDER BY id LIMIT 100"
+        };
+        let mut query = c.prepare_cached(sql).map_err(|_| ERR)?;
+        let cursor = after.unwrap_or_default();
+        let mut rows = match request {
+            Some(id) => query.query(params![self.id, cursor, id]),
+            None => query.query(params![self.id, cursor]),
+        }
+        .map_err(|_| ERR)?;
         let mut out = vec![];
         while let Some(row) = rows.next().map_err(|_| ERR)? {
             let name: String = row.get(3).map_err(|_| ERR)?;

@@ -145,7 +145,7 @@ impl Session {
         let id = self.client.submit(self.id, &self.input(message)?).await?;
         self.client.watch(id).await
     }
-    fn input_id(&self, request: &str) -> SdkResult<i64> {
+    pub(super) fn input_id(&self, request: &str) -> SdkResult<i64> {
         self.client
             .db
             .lock()

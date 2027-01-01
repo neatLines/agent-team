@@ -37,7 +37,8 @@
 | 场景 | API | 示例 |
 | --- | --- | --- |
 | 多轮对话、进程重启后续接、查询历史、控制执行 | 异步 `managed_agents_sdk::sessions::Client` | [两轮会话](examples/session.rs) |
-| 按题隔离工作区、多轮执行、沙箱验收和版本比较 | `Session::send`、`Session::environment`、`Session::events_after`、`Session::close` | [测评接入案例](../docs/eval-managed-agents.md) · [Agent Eval 工作台](../eval/README.md) · [执行流程](../eval/src/engine.rs) |
+| 持久任务、跨应用重启取回结果 | `Session::enqueue`、`RunWorker::serve` | [独立 Worker](examples/durable_run.rs) |
+| 按题隔离工作区、多轮执行、沙箱验收和版本比较 | `Session::run`、`Session::environment`、`Session::events_after`、`Session::close` | [测评接入案例](../docs/eval-managed-agents.md) · [Agent Eval 工作台](../eval/README.md) · [执行流程](../eval/src/engine.rs) |
 | 应用自行管理 ADX 环境、CLI 会话 ID 和输入 | 阻塞式 `managed_agents_sdk::Adx` | [ACP 客户端](src/acp.rs) |
 
 常规应用从会话 API 开始。底层 `Adx` 使用阻塞 HTTP 客户端，在 Tokio 中应将其创建、调用与释放放进阻塞工作线程。
@@ -132,7 +133,89 @@ async fn ask(client: &Client, config: &SessionConfig) -> managed_agents_sdk::Res
 | `Activity` | 单条输入的最新状态、可见文本、工具及用量快照。用 `session.status(request_id)` 定点查询或 `client.activity(limit).await` 查询最近记录 |
 | `Event` | 带游标的持久记录，包含会话、可选输入 ID、时间、类型和内容。见[事件定义](src/sessions/events.rs) |
 
-### 观察一条输入
+### Run、文件交付与批量执行
+
+`Session::run` 启动一次进程内执行，返回可克隆的 [Run](src/sessions/run.rs)。可以在受理之后再订阅，事件从持久日志补读，按本次请求过滤，终态后自动结束。保存 `run.receipt()` 和最后处理完的事件 ID 后，可以用 `client.get_run(&receipt)` 及 `run.events_after(Some(id))` 继续观察，无需重交输入。
+
+```rust
+let run = session.run(&Message::new("review-1", "把结论写入 report.md")).await?;
+let mut events = run.events()?;
+while let Some(item) = events.recv().await {
+    let event = item?;
+    println!("{} {:?}", event.id, event.kind);
+}
+let reply = run.result()?;
+let artifacts = session.artifacts();
+let files = artifacts.list().await?;
+let report = artifacts.read_text("report.md").await?;
+artifacts.download("report.md", "review-1.md").await?;
+```
+
+- `status()` 返回进度，`result()` 立即查询，尚未结束时返回 `Conflict`。`wait().await` 等待终态。调用方等待超时时，`wait_timeout(duration).await` 返回 `Ok(None)`，任务仍可继续。运行时限到达由 `Err(Error::TimedOut)` 表示。使用 `pause`、`resume`、`cancel` 控制对应的输入。取消和终态可能竞争，最终结果以持久记录为准。
+- [Artifacts](src/sessions/artifact.rs) 读取 Linux 宿主与 ADX 共享的显式工作目录挂载。应用负责授权和保留挂载源目录，使用可信的独立目录，读取期间不要重新配置或启动写入。默认沙箱内临时目录不支持此接口。应在执行空闲、关闭会话之前取回文件。
+- `list()` 和 `list_dir("out")` 列出该层的普通文件名。`read` 返回完整字节，`read_text` 校验 UTF-8，`read_limited(path, n)` 在超过 n 字节时拒绝，只有 `preview(path, n)` 主动截取前缀。`download` 读取完整内容后在调用方指定的可信目录新建文件，拒绝覆盖。完整读取需要相应内存。
+- 相对路径按目录逐级打开，拒绝越界、链接和特殊文件。匹配已挂载的 `/run/secrets/` 凭据值时拒绝交付。应用仍需审查其他敏感内容。可参考 [Lab 收集研究成果](../lab/src/research.rs) 和 [Eval 预览提交](../eval/src/engine.rs)。
+
+[Batch](src/sessions/batch.rs) 是进程内并发调度器。默认并发为 1，同一会话的消息按输入顺序串行。不同会话可并行，返回的每个结果与输入位置一一对应。单项失败不丢弃其他结果，是否继续使用这些结果由应用决定。
+
+```rust
+let results = client.batch([
+    (first.clone(), Message::new("trial-1", "检查边界条件")),
+    (second.clone(), Message::new("trial-2", "检查错误处理")),
+]).concurrency(2).run().await?;
+for result in results {
+    match result {
+        Ok(reply) => println!("{}", reply.output.answer),
+        Err(error) => eprintln!("{error}"),
+    }
+}
+```
+
+需要整批取消时用 `batch.start()?` 取得句柄，调用 `handle.cancel()` 后仍可 `handle.wait().await` 收集结果。可将 `handle.cancellation()` 返回的取消句柄交给另一任务调用 `cancel()`。排队项会跳过，本批启动的执行会收到取消请求，复用的外部请求只停止等待。丢弃句柄不会自动取消。批次本身不落盘，需要跨进程运行的输入请逐个使用下述持久队列。
+
+### 独立 Worker 与长任务恢复
+
+应用和 [RunWorker](src/sessions/worker.rs) 可以分别启动。应用在文件会话库上调用 `session.enqueue(&message).await?` 即可获得同样的 Run 句柄。Worker 可以晚于提交启动。使用 `client.pending_runs()?` 枚举尚未结束的持久任务，或凭业务侧保存的回执取回指定结果。
+
+```rust
+// 应用进程
+let run = session.enqueue(&Message::new("long-1", "完成长任务")).await?;
+let receipt = run.receipt();
+
+// 独立进程，由服务管理器托管
+RunWorker::open(db_path, runtime)?.serve(4).await?;
+
+// 重启后的应用进程
+let run = client.get_run(&receipt)?;
+let result = run.wait().await?;
+```
+
+每个库只允许一个应用持有者和一个独立 Worker。二者应使用同一 SDK 版本、同一本地数据库路径、相同的绝对挂载路径及运行配置。Worker 使用自己的 RuntimeConfig 和 ADX 环境变量，切勿用权限更高或绑定目录不同的配置接管。不要混用旧版进程。SQLite 存储消息与会话配置，仅授权可信进程访问。
+
+| 事件 | 处理 |
+|---|---|
+| 应用重启 | 独立 Worker 继续执行，重新打开 Client 后可查进度、订阅和控制 |
+| 尚未领取 | 保持 queued，支持暂停、继续、取消。领取时重新检查 Agent 是否已停用 |
+| Worker 领取后异常退出 | 下次 Worker 打开时将未确认执行标成 unknown，原因为 worker_restarted。核对外部操作后再决定下一步，不自动重发 |
+| Worker 尚未启动或离线 | 队列不会自行推进。用进程管理器监督 Worker，调用方可设置等待超时 |
+| 使用普通 run、send、submit 的进程退出 | 沿用原有恢复规则，由下一个 Client 将遗留的在途执行标为 unknown |
+
+`serve(n)` 在最多 n 个并发位置上轮询。也可用 `run_once().await?` 领取并处理至多一项，返回值表示是否领取，任务成败通过 Run 查询。执行时限从 Worker 开始执行时计算。应用的评分、文件收集、业务归档及会话关闭仍由应用负责。
+
+[独立进程示例](examples/durable_run.rs) 使用前文的 ADX、ACP 和 SESSION_STATE_DIR 配置，单独保存到 durable.db。示例启用 TrustedSandbox，只使用可信工作区。真实运行会调用模型。先构建，再于两个终端分别运行 Worker 和应用。
+
+```bash
+cargo build --locked -p managed-agents-sdk --example durable_run
+# 终端 A
+target/debug/examples/durable_run worker 2
+# 终端 B
+id=$(target/debug/examples/durable_run submit '请检查工作目录并简述结果')
+target/debug/examples/durable_run wait "$id"
+```
+
+`cancel "$id"` 可请求取消，随后用 wait 核对结果。仅测试跨进程通信时，构建后执行 `node --test managed-agents-sdk/tests/worker.mjs`，使用本地模拟 ADX 和 ACP，不访问模型。
+
+### 会话级观察与兼容接口
 
 ```rust
 use managed_agents_sdk::sessions::{EventKind, Message, Session};
@@ -181,11 +264,11 @@ DSH 通过原生 `turn/end` 确认模型传输错误且 ACP 返回对应的 prom
 
 创建环境前，SDK 将创建请求身份和规格持久化至绑定目录。重启后按需核对未完成的创建和释放操作。受理过的用户输入不会随环境请求重放。见[创建响应丢失时的处理](DESIGN.md#创建请求的响应丢了怎么办)。
 
-每次独立推理启动一次 CLI，运行中追加的指令复用当前进程。中断、暂停和恢复使用原消息的 `request_id`。过期操作返回冲突或找不到请求。宿主重启后，之前无法确认的输入标为 `unknown`。应用需要核对外部副作用。
+每次独立推理启动一次 CLI，运行中追加的指令复用当前进程。中断、暂停和恢复使用原消息的 `request_id`。过期操作返回冲突或找不到请求。执行持有者重启后，之前无法确认的在途输入标为 `unknown`。应用需要核对外部副作用。
 
 低层接口 `Cli.timeout` 使用 `Option<u64>`。传入 `None` 时，SDK 省略 ADX `process.start` 的 `timeout` 字段。各次 HTTP 请求仍有独立的网络超时。
 
-每个会话同一时间运行一个推理请求。`send_interactive` 可接收阶段性文字，并在执行器支持时向当前请求追加指令。排队和唤醒由应用处理。`pause(request_id)`、`resume(request_id)`、`interrupt(request_id)` 操作指定的在途输入，`close` 归档会话并尝试释放环境。更多接口见[运行控制与分页](../docs/jobs.md)。
+每个会话同一时间运行一个推理请求。`send_interactive` 可接收阶段性文字，并在执行器支持时向当前请求追加指令。同会话多条消息的排队可使用 Batch，聊天唤醒由应用处理。`pause(request_id)`、`resume(request_id)`、`interrupt(request_id)` 操作指定的在途输入，`close` 归档会话并尝试释放环境。更多接口见[运行控制与分页](../docs/jobs.md)。
 
 ## 职责边界
 

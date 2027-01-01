@@ -11,12 +11,14 @@ pub(crate) fn activity(
             "SELECT r.request,
             CASE
                 WHEN p.state='pending' AND c.phase IN ('pausing','paused','resuming') THEN c.phase
+                WHEN p.state='pending' AND d.claimed=0 THEN 'queued'
                 ELSE p.state
             END,
             l.text,l.model,l.input,l.output,
             coalesce(l.elapsed,cast((julianday('now')-l.started)*86400000 as integer)),
             s.agent,s.id,cast((l.started-2440587.5)*86400 as integer),l.tools,json_extract(p.result,'$.reason')
          FROM live l
+         LEFT JOIN durable_jobs d ON d.run=l.run
          LEFT JOIN run_controls c ON l.run=c.run
          JOIN runs r ON r.id=l.run
          JOIN sessions s ON s.id=r.sid
@@ -90,7 +92,7 @@ impl Client {
             loop {
                 let done = !matches!(
                     row.status.as_str(),
-                    "pending" | "cancelling" | "paused" | "pausing" | "resuming"
+                    "queued" | "pending" | "cancelling" | "paused" | "pausing" | "resuming"
                 );
                 if tx.send(row).await.is_err() || done {
                     break;
@@ -108,8 +110,12 @@ impl Client {
         Ok(rx)
     }
     pub(super) async fn cancel(&self, id: i64) -> SdkResult<()> {
-        let conn = self.db.lock().map_err(|_| ERR)?;
-        if conn
+        let mut conn = self.db.lock().map_err(|_| ERR)?;
+        let tx = conn.transaction().map_err(|_| ERR)?;
+        let changed=tx.execute("UPDATE message_results SET state='cancelled' WHERE run=?1 AND state='pending' AND EXISTS(SELECT 1 FROM durable_jobs WHERE run=?1 AND claimed=0)",[id]).map_err(|_|ERR)?;
+        if changed == 1 {
+            tx.execute("UPDATE live SET elapsed=cast((julianday('now')-started)*86400000 as integer) WHERE run=?",[id]).map_err(|_|ERR)?;
+        } else if tx
             .execute(
                 "UPDATE message_results SET state='cancelling' WHERE run=? AND state='pending'",
                 [id],
@@ -119,7 +125,7 @@ impl Client {
         {
             return Err(Error::Conflict);
         }
-        Ok(())
+        tx.commit().map_err(|_| ERR)
     }
 
     /// Mark the session inactive before releasing its ADX lease. If cleanup fails,

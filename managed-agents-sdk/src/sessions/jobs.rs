@@ -5,6 +5,11 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
     // Keep the existing session exclusion and startup recovery checks on message_results.
     conn.execute_batch(
         "
+        CREATE TABLE IF NOT EXISTS durable_jobs(
+            run INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+            claimed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS durable_ready ON durable_jobs(claimed,run);
         CREATE TABLE IF NOT EXISTS run_controls(
             run INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
             phase TEXT NOT NULL DEFAULT 'pending'
@@ -35,7 +40,11 @@ fn transition(db: &Db, id: i64, from: &str, to: &str) -> SdkResult<()> {
     let conn = db.lock().map_err(|_| ERR)?;
     let changed = conn
         .execute(
-            "UPDATE run_controls SET phase=?3 WHERE run=?1 AND phase=?2
+            "UPDATE run_controls SET phase=CASE
+            WHEN EXISTS(SELECT 1 FROM durable_jobs WHERE run=?1 AND claimed=0)
+            THEN CASE ?3 WHEN 'pausing' THEN 'paused' WHEN 'resuming' THEN 'pending' ELSE ?3 END
+            ELSE ?3 END
+        WHERE run=?1 AND phase=?2
         AND EXISTS(SELECT 1 FROM message_results WHERE run=?1 AND state='pending')",
             params![id, from, to],
         )

@@ -4,7 +4,7 @@ use crate::{Adx, Cli, Interaction, Progress};
 use serde_json::{Value, json};
 use std::time::Instant;
 
-struct Execution {
+pub(super) struct Execution {
     id: i64,
     sid: i64,
     key: String,
@@ -25,6 +25,14 @@ fn identity(ctx: &RunContext) -> SdkResult<String> {
 
 // Admission, deduplication and choosing the effective profile are a single transaction.
 fn admit(db: &Db, sid: i64, input: &RunInput) -> SdkResult<(i64, Option<Execution>)> {
+    admit_mode(db, sid, input, false)
+}
+pub(super) fn admit_mode(
+    db: &Db,
+    sid: i64,
+    input: &RunInput,
+    durable: bool,
+) -> SdkResult<(i64, Option<Execution>)> {
     if input.request_id.trim().is_empty() || input.message.trim().is_empty() {
         return Err(Error::Invalid);
     }
@@ -55,7 +63,8 @@ fn admit(db: &Db, sid: i64, input: &RunInput) -> SdkResult<(i64, Option<Executio
         return Ok((id, None));
     }
     let a = live::idle(&tx, sid)?;
-    let profile = events::snapshot(&tx, sid)?;
+    let mut profile = events::snapshot(&tx, sid)?;
+    profile.disabled = false;
     if profiles::get_profile(&tx, &a.id)?.disabled {
         return Err(Error::Forbidden);
     }
@@ -63,14 +72,7 @@ fn admit(db: &Db, sid: i64, input: &RunInput) -> SdkResult<(i64, Option<Executio
     if config != input.context {
         return Err(Error::Conflict);
     }
-    let prior = tx
-        .query_row("SELECT body FROM checkpoints WHERE sid=?", [sid], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()
-        .map_err(|_| ERR)?
-        .map(|body| serde_json::from_str(&body).map_err(|_| Error::RecoveryRequired))
-        .transpose()?;
+    let prior = checkpoint(&tx, sid)?;
     let key = env_key(&tx, sid)?;
     let id = tx
         .query_row(
@@ -88,6 +90,12 @@ fn admit(db: &Db, sid: i64, input: &RunInput) -> SdkResult<(i64, Option<Executio
         .map_err(|_| ERR)?;
     tx.execute("INSERT INTO live(run) VALUES(?)", [id])
         .map_err(|_| ERR)?;
+    if durable {
+        tx.execute("INSERT INTO durable_jobs(run) VALUES(?)", [id])
+            .map_err(|_| ERR)?;
+        tx.commit().map_err(|_| ERR)?;
+        return Ok((id, None));
+    }
     tx.commit().map_err(|_| ERR)?;
     Ok((
         id,
@@ -102,6 +110,76 @@ fn admit(db: &Db, sid: i64, input: &RunInput) -> SdkResult<(i64, Option<Executio
     ))
 }
 
+fn checkpoint(tx: &Connection, sid: i64) -> SdkResult<Option<Checkpoint>> {
+    tx.query_row("SELECT body FROM checkpoints WHERE sid=?", [sid], |r| {
+        r.get::<_, String>(0)
+    })
+    .optional()
+    .map_err(|_| ERR)?
+    .map(|body| serde_json::from_str(&body).map_err(|_| Error::RecoveryRequired))
+    .transpose()
+}
+
+// The session remains busy from admission through finish, so its settings and checkpoint
+// cannot change while the task is queued. Never persist a second copy of auth headers.
+pub(super) fn claim(db: &Db) -> SdkResult<Option<Execution>> {
+    let mut c = db.lock().map_err(|_| ERR)?;
+    let tx = c.transaction().map_err(|_| ERR)?;
+    let row = tx
+        .query_row(
+            "SELECT r.id,r.sid,r.request,r.message FROM durable_jobs d
+        JOIN runs r ON r.id=d.run JOIN message_results p ON p.run=r.id
+        JOIN run_controls c ON c.run=r.id
+        WHERE d.claimed=0 AND p.state='pending' AND c.phase='pending' ORDER BY r.id LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| ERR)?;
+    let Some((id, sid, request_id, message)) = row else {
+        return Ok(None);
+    };
+    let mut profile = events::snapshot(&tx, sid)?;
+    let agent: String = tx
+        .query_row("SELECT agent FROM sessions WHERE id=?", [sid], |r| r.get(0))
+        .map_err(|_| ERR)?;
+    profile.disabled = profiles::get_profile(&tx, &agent)?.disabled;
+    let job = Execution {
+        id,
+        sid,
+        key: env_key(&tx, sid)?,
+        profile,
+        prior: checkpoint(&tx, sid)?,
+        input: RunInput {
+            request_id,
+            message,
+            context: session::settings(&tx, sid)?,
+        },
+    };
+    tx.execute("UPDATE durable_jobs SET claimed=1 WHERE run=?", [id])
+        .map_err(|_| ERR)?;
+    tx.commit().map_err(|_| ERR)?;
+    Ok(Some(job))
+}
+
+impl Execution {
+    pub(super) fn perform(self, db: &Db, listener: crate::Listener) -> SdkResult<MessageResult> {
+        let outcome = if self.profile.disabled {
+            Outcome::Error(Error::Forbidden)
+        } else {
+            self.invoke(db, listener)
+        };
+        self.finish(db, outcome)
+    }
+}
+
 pub(super) fn start(
     db: Db,
     sid: i64,
@@ -109,12 +187,8 @@ pub(super) fn start(
     listener: crate::Listener,
 ) -> SdkResult<(i64, Option<Worker>)> {
     let (id, execution) = admit(&db, sid, input)?;
-    let worker = execution.map(|job| {
-        tokio::task::spawn_blocking(move || {
-            let outcome = job.invoke(&db, listener);
-            job.finish(&db, outcome)
-        })
-    });
+    let worker =
+        execution.map(|job| tokio::task::spawn_blocking(move || job.perform(&db, listener)));
     Ok((id, worker))
 }
 
@@ -176,6 +250,7 @@ fn saved_result(c: &Connection, id: i64, sid: i64) -> SdkResult<MessageResult> {
             match data["reason"].as_str() {
                 Some("recovery_required") => Err(Error::RecoveryRequired),
                 Some("environment") => Err(Error::Environment),
+                Some("disabled") => Err(Error::Forbidden),
                 Some("model_transport") => Err(Error::ModelTransport),
                 Some("harness_stopped") => Err(Error::Stopped(
                     serde_json::from_value(data["stop_reason"].clone()).map_err(|_| ERR)?,
@@ -510,6 +585,7 @@ impl Execution {
                 "failed",
                 Some(json!({"reason":"harness_stopped","stop_reason":reason}).to_string()),
             ),
+            Err(Error::Forbidden) => ("failed", Some(json!({"reason":"disabled"}).to_string())),
             Err(Error::ModelTransport) => (
                 "failed",
                 Some(json!({"reason":"model_transport"}).to_string()),
